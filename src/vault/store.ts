@@ -23,9 +23,10 @@ export class MandateStore {
   async load(): Promise<SellerMandate> {
     if (this.current) return this.current;
     try {
-      const raw = JSON.parse(await readFile(this.path, "utf8")) as SellerMandate;
-      // Mandates written before a knob existed get the default for it (never overwriting a set value).
-      this.current = MandateSchema.parse({ ...raw, b2b: { ...defaultMandate(raw.seller_id).b2b, ...raw.b2b } });
+      const raw = JSON.parse(await readFile(this.path, "utf8")) as Partial<SellerMandate> & { b2b?: object };
+      const fresh = defaultMandate(raw.seller_id);
+      // Legacy (pre-flattening) mandates restart from defaults; otherwise new knobs get their default.
+      this.current = MandateSchema.parse(raw.b2b ? fresh : { ...fresh, ...raw, items: { ...fresh.items, ...raw.items } });
     } catch {
       this.current = defaultMandate();
       await this.persist(this.current);

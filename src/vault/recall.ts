@@ -105,6 +105,11 @@ export class CogneeNegotiationMemory implements NegotiationMemoryPort {
     return this.dataset;
   }
 
+  /** Facts waiting for the next batched write, and facts written this process. */
+  get counts() {
+    return { queued: this.queue.length, written: this.written.size };
+  }
+
   private note(event: string, detail: string) {
     this.log.push({ at: new Date().toISOString(), event, detail: detail.slice(0, 300) });
     if (this.log.length > 50) this.log.shift();

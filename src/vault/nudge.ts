@@ -2,20 +2,20 @@
  * Strategic Nudge engine: candidate counter-offer generation and ranking.
  *
  * Instead of meeting a lowball halfway on price, the engine enumerates
- * trade-offs the mandate authorizes (bundles, faster settlement, deposits,
- * commitments, volume breaks), keeps only those that clear the Policy Gate
+ * trade-offs the mandate authorizes (faster settlement, deposits, commitments,
+ * index clauses, volume breaks), keeps only those that clear the Policy Gate
  * and the round's utility bar, and ranks them by how close they land to what
  * the buyer has revealed they want.
  */
 import { stickerPrice, TIER_REQUIREMENTS } from "../shared/catalog.ts";
-import type { BundleAddon, PriceAdjustment, SellerRationale, SettlementRail, Terms } from "../shared/envelope.ts";
+import type { PriceAdjustment, SellerRationale, SettlementRail, Terms } from "../shared/envelope.ts";
 import { NET_DAYS } from "../shared/envelope.ts";
 import type { DealContext, Evaluation } from "./economics.ts";
-import { authorizedDiscount, baseTarget, buyerCost, earlyPayDiscount, loyaltyDiscount, round4, scarcity } from "./economics.ts";
+import { authorizedDiscount, baseTarget, buyerCost, competitiveDiscount, earlyPayDiscount, loyaltyDiscount, round4, scarcity } from "./economics.ts";
 import type { SellerMandate } from "./mandate.ts";
 import { checkTerms } from "./policy-gate.ts";
 
-export type CandidateKind = "BUNDLE" | "EARLY_PAY" | "INDEX" | "PREMIUM" | "REPRICE" | "TERMS" | "COMMITMENT" | "VOLUME" | "PRICE" | "HOLD";
+export type CandidateKind = "EARLY_PAY" | "INDEX" | "PREMIUM" | "REPRICE" | "TERMS" | "COMMITMENT" | "VOLUME" | "PRICE" | "HOLD";
 
 /** Highest premium over sticker the agent will quote for tenure risk or a market move. */
 const MAX_PREMIUM = 0.15;
@@ -35,45 +35,6 @@ export interface Candidate {
   score: number;
 }
 
-const D2C_SINGLE_STEPS = [0, 0.02, 0.04, 0.05, 0.06, 0.075, 0.08, 0.1];
-const D2C_BUNDLE_STEPS = [0, 0.04, 0.06, 0.08, 0.1, 0.12, 0.15];
-
-function scale(price: number, discount: number) {
-  return Math.max(1, Math.round(price * (1 - discount)));
-}
-
-function d2cCandidates(m: SellerMandate, ctx: DealContext, offer: Terms): Terms[] {
-  const out: Terms[] = [];
-  const base = { net_days: 0 as const, upfront_pct: 1, commitment_months: 0, settlement_rail: d2cRail(ctx, offer) };
-  const anchorSticker = stickerPrice(ctx.anchor, offer.quantity);
-  for (const d of D2C_SINGLE_STEPS) {
-    if (d > m.d2c.single_max_discount_pct + 1e-9) continue;
-    out.push({ ...base, unit_price: scale(anchorSticker, d), quantity: offer.quantity, bundle_addon_items: [] });
-  }
-  const complements = ctx.anchor.complement_ids.filter((id) => ctx.catalog[id] && m.items[id] && ctx.catalog[id]!.inventory > 0);
-  const bundles: string[][] = complements.map((id) => [id]);
-  if (complements.length > 1) bundles.push(complements);
-  for (const ids of bundles) {
-    for (const d of D2C_BUNDLE_STEPS) {
-      if (d > m.d2c.bundle_max_discount_pct + 1e-9) continue;
-      const addons: BundleAddon[] = ids.map((id) => ({
-        listing_id: id,
-        quantity: 1,
-        unit_price: scale(stickerPrice(ctx.catalog[id]!, 1), d),
-      }));
-      out.push({ ...base, unit_price: scale(anchorSticker, d), quantity: offer.quantity, bundle_addon_items: addons });
-    }
-  }
-  return out;
-}
-
-function d2cRail(ctx: DealContext, offer: Terms): SettlementRail {
-  if (offer.settlement_rail !== "SCHEDULED_INVOICE" && ctx.anchor.accepted_rails.includes(offer.settlement_rail)) {
-    return offer.settlement_rail;
-  }
-  return ctx.anchor.accepted_rails.find((r) => r !== "SCHEDULED_INVOICE") ?? "INSTANT_WALLET";
-}
-
 /** Index clauses worth proposing: published indices that actually move some of this product's inputs. */
 function clauseOptions(m: SellerMandate, ctx: DealContext, offer: Terms, commitment: number): Array<PriceAdjustment | undefined> {
   const out: Array<PriceAdjustment | undefined> = [undefined];
@@ -82,7 +43,7 @@ function clauseOptions(m: SellerMandate, ctx: DealContext, offer: Terms, commitm
   for (const idx of ctx.anchor.price_indices ?? []) {
     const covered = econ?.components.filter((c) => c.index_id === idx.id).reduce((s, c) => s + c.weight, 0) ?? 0;
     if (covered < MIN_INDEX_WEIGHT) continue;
-    for (const pass of m.b2b.index_pass_through_levels) out.push({ index_id: idx.id, pass_through_pct: pass, band_pct: m.b2b.index_band_pct });
+    for (const pass of m.index_pass_through_levels) out.push({ index_id: idx.id, pass_through_pct: pass, band_pct: m.index_band_pct });
   }
   // Mirror the buyer's own clause back if it proposed one.
   if (offer.price_adjustment) out.push(offer.price_adjustment);
@@ -96,7 +57,7 @@ function clauseOptions(m: SellerMandate, ctx: DealContext, offer: Terms, commitm
  * Null when sticker already works or nothing up to `to` does.
  */
 function costJustifiedPrice(m: SellerMandate, ctx: DealContext, base: Terms, sticker: number, to: number): number | null {
-  const target = baseTarget(m, ctx);
+  const target = baseTarget(m);
   const ok = (p: number) => {
     const v = checkTerms(m, ctx, { ...base, unit_price: p });
     return v.pass && v.evaluation.utility.total >= target;
@@ -112,7 +73,7 @@ function costJustifiedPrice(m: SellerMandate, ctx: DealContext, base: Terms, sti
   return hi;
 }
 
-function b2bCandidates(m: SellerMandate, ctx: DealContext, offer: Terms): Terms[] {
+function candidateTerms(m: SellerMandate, ctx: DealContext, offer: Terms): Terms[] {
   const out: Terms[] = [];
   const req = TIER_REQUIREMENTS[ctx.tier];
   const quantities = new Set([offer.quantity]);
@@ -123,7 +84,7 @@ function b2bCandidates(m: SellerMandate, ctx: DealContext, offer: Terms): Terms[
     }
   }
   // Shared capacity: if the order no longer fits this quarter, propose what does.
-  const capacity = m.b2b.capacity_per_quarter[ctx.anchor._id];
+  const capacity = m.capacity_per_quarter[ctx.anchor._id];
   if (capacity && !scarcity(m, ctx, offer.quantity).ok) {
     const room = capacity - (ctx.exposure?.listing_committed_units ?? 0);
     quantities.delete(offer.quantity);
@@ -134,17 +95,19 @@ function b2bCandidates(m: SellerMandate, ctx: DealContext, offer: Terms): Terms[
     const sticker = stickerPrice(ctx.anchor, quantity);
     const ceiling = Math.floor(sticker * Math.min(1 + MAX_PREMIUM, ctx.anchor.offer_band.max_pct));
     for (const net_days of NET_DAYS) {
-      if (net_days > req.max_net_days || net_days > m.b2b.standard_net_days) continue;
-      for (const upfront_pct of m.b2b.upfront_levels) {
+      if (net_days > req.max_net_days || net_days > m.standard_net_days) continue;
+      for (const upfront_pct of m.upfront_levels) {
         if (upfront_pct + 1e-9 < req.min_upfront_pct) continue;
         if ((upfront_pct === 1) !== (net_days === 0)) continue;
-        for (const commitment_months of m.b2b.commitment_levels) {
+        for (const commitment_months of m.commitment_levels) {
           for (const price_adjustment of clauseOptions(m, ctx, offer, commitment_months)) {
             const settlement_rail: SettlementRail = net_days === 0 ? "INSTANT_BANK" : "SCHEDULED_INVOICE";
-            const base: Terms = { unit_price: sticker, quantity, bundle_addon_items: [], net_days, upfront_pct, commitment_months, settlement_rail };
+            const base: Terms = { unit_price: sticker, quantity, net_days, upfront_pct, commitment_months, settlement_rail };
             if (price_adjustment) base.price_adjustment = price_adjustment;
             const allowed = authorizedDiscount(m, ctx, base);
-            for (const d of new Set([0, allowed, allowed / 2])) {
+            // Competing for a tender: concede in quarter steps so the price can move round by round.
+            const steps = competitiveDiscount(m, ctx) > 0 ? [0, allowed / 4, allowed / 2, (3 * allowed) / 4, allowed] : [0, allowed, allowed / 2];
+            for (const d of new Set(steps)) {
               // Round the price up to the cent so the discount never exceeds what is authorized.
               out.push({ ...base, unit_price: Math.ceil(sticker * (1 - d)) });
             }
@@ -182,15 +145,14 @@ export interface OfferPressure {
 }
 
 export function classify(m: SellerMandate, ctx: DealContext, offer: Terms, t: Terms, p: OfferPressure): { kind: CandidateKind; rationale: SellerRationale } {
-  if (t.bundle_addon_items.length > 0) return { kind: "BUNDLE", rationale: "BUNDLE_NUDGE" };
   const sticker = stickerPrice(ctx.anchor, t.quantity);
   const discounted = t.unit_price < sticker;
   const effDays = (1 - t.upfront_pct) * t.net_days;
   const offerEffDays = (1 - offer.upfront_pct) * offer.net_days;
   if (p.capacityForced && t.quantity < offer.quantity) return { kind: "VOLUME", rationale: "CAPACITY_CONSTRAINED" };
   if (t.price_adjustment && t.price_adjustment.index_id !== offer.price_adjustment?.index_id) return { kind: "INDEX", rationale: "INDEX_LINKED_PRICING" };
-  if (ctx.mode === "B2B" && discounted && effDays < offerEffDays && earlyPayDiscount(m, ctx, t) > 0) return { kind: "EARLY_PAY", rationale: "EARLY_PAY_INCENTIVE" };
-  if (p.tierForced) return { kind: "TERMS", rationale: "ESCROW_REQUIRED" };
+  if (discounted && effDays < offerEffDays && earlyPayDiscount(m, t) > 0) return { kind: "EARLY_PAY", rationale: "EARLY_PAY_INCENTIVE" };
+  if (p.tierForced) return { kind: "TERMS", rationale: "PREPAYMENT_REQUIRED" };
   if (p.creditForced && t.upfront_pct > offer.upfront_pct) return { kind: "TERMS", rationale: "CREDIT_LIMIT" };
   if (t.unit_price > sticker) {
     return t.commitment_months > 0 && !t.price_adjustment ? { kind: "PREMIUM", rationale: "TENURE_RISK_PREMIUM" } : { kind: "REPRICE", rationale: "MARKET_REPRICE" };
@@ -220,7 +182,6 @@ export function generateCounters(
   target: number,
   opts: {
     limit?: number;
-    declinedAddons?: Set<string>;
     resisted?: ResistedLevers;
     /**
      * Utility bar for counters that keep the contract term the buyer asked for. A buyer requesting a
@@ -231,10 +192,7 @@ export function generateCounters(
   } = {},
 ): NudgeResult {
   const limit = opts.limit ?? 6;
-  const declined = opts.declinedAddons ?? new Set<string>();
-  let raw = ctx.mode === "D2C" ? d2cCandidates(m, ctx, offer) : b2bCandidates(m, ctx, offer);
-  // Revealed preference: once a buyer strips an add-on we proposed, stop pushing it.
-  if (declined.size > 0) raw = raw.filter((t) => t.bundle_addon_items.every((a) => !declined.has(a.listing_id)));
+  const raw = candidateTerms(m, ctx, offer);
   const offerGate = checkTerms(m, ctx, offer);
   const pressure: OfferPressure = {
     tierForced: offerGate.breaches.includes("TERMS_TIER_BREACH"),
@@ -271,7 +229,7 @@ export function generateCounters(
     const gap = (buyerCost(ctx, terms, offer.commitment_months) - offerCost) / anchorValue;
     // Nudge preference: favour trade-offs over plain price cuts, especially against a lowball.
     let score = gap;
-    if (kind === "BUNDLE" || kind === "EARLY_PAY" || kind === "VOLUME" || kind === "INDEX") score -= 0.01;
+    if (kind === "EARLY_PAY" || kind === "VOLUME" || kind === "INDEX") score -= 0.01;
     if (kind === "PRICE" && lowball) score += 0.02;
     // Revealed preference: don't keep pushing what the buyer already refused (tier-forced deposits excepted).
     if (resisted && !pressure.tierForced && !pressure.creditForced) {

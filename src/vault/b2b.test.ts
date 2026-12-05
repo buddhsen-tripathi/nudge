@@ -3,8 +3,6 @@
  * the dependent network (group credit, shared capacity), multi-month quote validity, and memory.
  */
 import { describe, expect, it } from "vitest";
-import { ACME_PROFILE, FRAME_PROFILE } from "../shared/buyer-agent.ts";
-import { daysListed } from "../shared/catalog.ts";
 import type { Envelope, Terms } from "../shared/envelope.ts";
 import { Envelope as EnvelopeSchema, makeEnvelope } from "../shared/envelope.ts";
 import { buildRelationship, ordersFromHistory, quarterOf } from "../shared/relationship.ts";
@@ -22,7 +20,7 @@ import { generateCounters } from "./nudge.ts";
 import { checkInbound, checkTerms } from "./policy-gate.ts";
 import type { NegotiationMemoryPort, RecallQuery } from "./recall.ts";
 import { briefFrom } from "./recall.ts";
-import { deterministicModel, negotiate, NOW, testSigner } from "./test-harness.ts";
+import { ACME, deterministicModel, FRAME, negotiate, NOW, testSigner } from "./test-harness.ts";
 
 const DAY = 86_400_000;
 const listings = seedListings(NOW);
@@ -44,10 +42,7 @@ function relationshipOf(buyerId: string, now = NOW): Relationship {
 function ctxB2B(opts: { book?: MarketBook | null; tier?: "A" | "B" | "C"; relationship?: Relationship; exposure?: Exposure; mandate?: typeof m } = {}): DealContext {
   const mm = opts.mandate ?? m;
   return {
-    mode: "B2B",
     anchor: gateway,
-    catalog: { [GW]: gateway },
-    days_listed: daysListed(gateway, NOW),
     tier: opts.tier ?? "A",
     economics: resolveEconomics(mm, opts.book === undefined ? market : opts.book, NOW, [GW]),
     ...(opts.relationship ? { relationship: opts.relationship } : {}),
@@ -58,7 +53,6 @@ function ctxB2B(opts: { book?: MarketBook | null; tier?: "A" | "B" | "C"; relati
 const b2b = (over: Partial<Terms> = {}): Terms => ({
   unit_price: 1_176_00,
   quantity: 120,
-  bundle_addon_items: [],
   net_days: 45,
   upfront_pct: 0,
   commitment_months: 0,
@@ -150,7 +144,7 @@ describe("contract tenure pricing", () => {
     expect(indexed12).toBeGreaterThan(fixed12);
   });
 
-  it("gate: clauses only on published indices, only over a term, only in B2B", () => {
+  it("gate: clauses only on published indices, only over a term", () => {
     const ctx = ctxB2B();
     const bad = checkTerms(m, ctx, b2b({ commitment_months: 6, price_adjustment: { index_id: "idx_unpublished", pass_through_pct: 1, band_pct: 0 } }));
     expect(bad.breaches).toContain("TERMS_INCOHERENT");
@@ -159,7 +153,7 @@ describe("contract tenure pricing", () => {
     // Aluminium is a cost input but not published as a contract index: a buyer naming it breaks protocol.
     const env = makeEnvelope({
       deal_id: "deal_test0000001",
-      mode: "B2B",
+     
       round_number: 1,
       sender: "BUYER",
       action: "OFFER",
@@ -201,7 +195,7 @@ describe("relationship tenure", () => {
     expect(loyaltyDiscount(m, ctxB2B({ relationship: { ...acme, late_rate: 0.3 } }))).toBe(0);
     expect(loyaltyDiscount(m, ctxB2B())).toBe(0);
     // Loyalty adds to (not replaces) the early-pay authorization.
-    const runway = { ...m, b2b: { ...m.b2b, liquidity_mode: "RUNWAY" as const } };
+    const runway = { ...m, liquidity_mode: "RUNWAY" as const };
     const net0 = { net_days: 0 as const, upfront_pct: 1 };
     expect(authorizedDiscount(runway, ctxB2B({ relationship: acme, mandate: runway }), net0)).toBeCloseTo(authorizedDiscount(runway, ctxB2B({ mandate: runway }), net0) + 0.01, 6);
   });
@@ -214,7 +208,7 @@ describe("relationship tenure", () => {
 
 describe("dependent network", () => {
   it("group credit: open invoices across the group cap new credit, deposits restore it", () => {
-    const tight = ctxB2B({ exposure: exposure({ group_open_credit: m.b2b.group_credit_limit - 50_000_00 }) });
+    const tight = ctxB2B({ exposure: exposure({ group_open_credit: m.group_credit_limit - 50_000_00 }) });
     expect(checkTerms(m, tight, b2b()).breaches).toContain("CREDIT_LIMIT_BREACH");
     expect(checkTerms(m, tight, b2b({ net_days: 0, upfront_pct: 1, settlement_rail: "INSTANT_BANK" })).breaches).not.toContain("CREDIT_LIMIT_BREACH");
     const res = generateCounters(m, tight, b2b(), 0.7);
@@ -224,7 +218,7 @@ describe("dependent network", () => {
   });
 
   it("shared capacity: a scarcity premium as the quarter fills, and a smaller counter when it's full", () => {
-    const cap = m.b2b.capacity_per_quarter[GW]!;
+    const cap = m.capacity_per_quarter[GW]!;
     const calm = evaluate(m, ctxB2B({ exposure: exposure({ listing_committed_units: 0 }) }), b2b());
     const busy = evaluate(m, ctxB2B({ exposure: exposure({ listing_committed_units: Math.round(cap * 0.85) }) }), b2b());
     expect(calm.scarcity_pct).toBe(0);
@@ -241,22 +235,22 @@ describe("dependent network", () => {
 });
 
 describe("multi-month quotes", () => {
-  async function round(req: Omit<RoundRequest, "listing" | "complements" | "underwriting" | "buyer_id" | "deal_id">, now: Date, book: MarketBook) {
+  async function round(req: Omit<RoundRequest, "listing" | "underwriting" | "buyer_id" | "deal_id">, now: Date, book: MarketBook) {
     const uw = underwrite(statsFromHistory(SEED_BUYERS.find((b) => b._id === "buyer_acme_robotics")!.history));
     return decideRound(
       { mandate: m, model: deterministicModel(), signer: await testSigner(), now, market: book },
-      { deal_id: "deal_quote000001", buyer_id: "buyer_acme_robotics", listing: gateway, complements: [], underwriting: { tier: uw.tier, stats: uw.stats }, ...req },
+      { deal_id: "deal_quote000001", buyer_id: "buyer_acme_robotics", listing: gateway, underwriting: { tier: uw.tier, stats: uw.stats }, ...req },
     );
   }
   const offer = makeEnvelope(
-    { deal_id: "deal_quote000001", mode: "B2B", round_number: 1, sender: "BUYER", action: "OFFER", terms: b2b({ unit_price: 1_100_00 }), rationale_code: null },
+    { deal_id: "deal_quote000001", round_number: 1, sender: "BUYER", action: "OFFER", terms: b2b({ unit_price: 1_100_00 }), rationale_code: null },
     NOW,
   );
 
   it("seller counters are firm quotes with a validity; buyers can't set one", async () => {
     const r1 = await round({ inbound: offer, history: [] }, NOW, market);
     expect(r1.outbound?.action).toBe("COUNTER_OFFER");
-    expect(new Date(r1.outbound!.valid_until!).getTime()).toBe(NOW.getTime() + m.b2b.quote_validity_days * DAY);
+    expect(new Date(r1.outbound!.valid_until!).getTime()).toBe(NOW.getTime() + m.quote_validity_days * DAY);
     expect(r1.decision.market?.quote_valid_until).toBe(r1.outbound!.valid_until);
     expect(EnvelopeSchema.safeParse({ ...offer, valid_until: NOW.toISOString() }).success).toBe(false);
   });
@@ -265,7 +259,7 @@ describe("multi-month quotes", () => {
     const r1 = await round({ inbound: offer, history: [] }, NOW, market);
     const later = new Date(NOW.getTime() + 3 * DAY);
     const spiked = shocked(market, 0.45, new Date(NOW.getTime() + DAY));
-    const accept = makeEnvelope({ deal_id: offer.deal_id, mode: "B2B", round_number: 2, sender: "BUYER", action: "ACCEPT", terms: r1.outbound!.terms, rationale_code: "BUYER_ACCEPTS" }, later);
+    const accept = makeEnvelope({ deal_id: offer.deal_id, round_number: 2, sender: "BUYER", action: "ACCEPT", terms: r1.outbound!.terms, rationale_code: "BUYER_ACCEPTS" }, later);
     const r2 = await round({ inbound: accept, history: [offer, r1.outbound!] }, later, spiked);
     expect(r2.status).toBe("AGREED");
     expect(r2.decision.market?.priced_as_of).toBe(r1.outbound!.issued_at);
@@ -274,9 +268,9 @@ describe("multi-month quotes", () => {
 
   it("an expired quote is re-priced at today's market instead of signed", async () => {
     const r1 = await round({ inbound: offer, history: [] }, NOW, market);
-    const later = new Date(NOW.getTime() + (m.b2b.quote_validity_days + 5) * DAY);
+    const later = new Date(NOW.getTime() + (m.quote_validity_days + 5) * DAY);
     const spiked = shocked(market, 0.45, new Date(NOW.getTime() + DAY));
-    const accept = makeEnvelope({ deal_id: offer.deal_id, mode: "B2B", round_number: 2, sender: "BUYER", action: "ACCEPT", terms: r1.outbound!.terms, rationale_code: "BUYER_ACCEPTS" }, later);
+    const accept = makeEnvelope({ deal_id: offer.deal_id, round_number: 2, sender: "BUYER", action: "ACCEPT", terms: r1.outbound!.terms, rationale_code: "BUYER_ACCEPTS" }, later);
     const r2 = await round({ inbound: accept, history: [offer, r1.outbound!] }, later, spiked);
     expect(r2.status).toBe("NEGOTIATING");
     expect(r2.agreement).toBeNull();
@@ -287,8 +281,8 @@ describe("multi-month quotes", () => {
 
   it("an expired quote the market hasn't moved against is still signed", async () => {
     const r1 = await round({ inbound: offer, history: [] }, NOW, market);
-    const later = new Date(NOW.getTime() + (m.b2b.quote_validity_days + 5) * DAY);
-    const accept = makeEnvelope({ deal_id: offer.deal_id, mode: "B2B", round_number: 2, sender: "BUYER", action: "ACCEPT", terms: r1.outbound!.terms, rationale_code: "BUYER_ACCEPTS" }, later);
+    const later = new Date(NOW.getTime() + (m.quote_validity_days + 5) * DAY);
+    const accept = makeEnvelope({ deal_id: offer.deal_id, round_number: 2, sender: "BUYER", action: "ACCEPT", terms: r1.outbound!.terms, rationale_code: "BUYER_ACCEPTS" }, later);
     const r2 = await round({ inbound: accept, history: [offer, r1.outbound!] }, later, market);
     expect(r2.status).toBe("AGREED");
   });
@@ -296,7 +290,7 @@ describe("multi-month quotes", () => {
 
 describe("negotiations with the market, relationship and network", () => {
   it("a 12-month frame agreement closes on an index-linked price, and the signature covers the clause", async () => {
-    const { last, history, signer } = await negotiate(FRAME_PROFILE, m, { market, relationship: relationshipOf(FRAME_PROFILE.buyer_id) });
+    const { last, history, signer } = await negotiate(FRAME(), m, { market, relationship: relationshipOf(FRAME().buyer_id) });
     expect(last.status).toBe("AGREED");
     const terms = last.agreement!.agreement.terms;
     expect(terms.commitment_months).toBe(12);
@@ -311,7 +305,7 @@ describe("negotiations with the market, relationship and network", () => {
   });
 
   it("a long-standing account gets relationship pricing in a cash-rich mandate", async () => {
-    const { history } = await negotiate(ACME_PROFILE, m, { market, relationship: relationshipOf("buyer_acme_robotics") });
+    const { history } = await negotiate(ACME(), m, { market, relationship: relationshipOf("buyer_acme_robotics") });
     const firstCounter = history.find((e) => e.sender === "SELLER")!;
     expect(firstCounter.rationale_code).toBe("RELATIONSHIP_PRICING");
     expect(firstCounter.terms!.unit_price).toBeLessThan(1_176_00);
@@ -319,14 +313,14 @@ describe("negotiations with the market, relationship and network", () => {
 
   it("revealed preference: levers the buyer pushed back on", () => {
     const seller = (terms: Terms, round: number, rationale: Envelope["rationale_code"] = "EARLY_PAY_INCENTIVE") =>
-      makeEnvelope({ deal_id: "deal_test0000001", mode: "B2B", round_number: round, sender: "SELLER", action: "COUNTER_OFFER", terms, rationale_code: rationale });
-    const buyer = (terms: Terms, round: number) => makeEnvelope({ deal_id: "deal_test0000001", mode: "B2B", round_number: round, sender: "BUYER", action: "COUNTER_OFFER", terms, rationale_code: null });
+      makeEnvelope({ deal_id: "deal_test0000001", round_number: round, sender: "SELLER", action: "COUNTER_OFFER", terms, rationale_code: rationale });
+    const buyer = (terms: Terms, round: number) => makeEnvelope({ deal_id: "deal_test0000001", round_number: round, sender: "BUYER", action: "COUNTER_OFFER", terms, rationale_code: null });
     const clause = { index_id: "idx_dram_contract", pass_through_pct: 1, band_pct: 0.02 };
     const hist = [buyer(b2b({ commitment_months: 12 }), 1), seller(b2b({ net_days: 0, upfront_pct: 1, commitment_months: 12, price_adjustment: clause }), 1)];
     const r = resistedLevers(hist, buyer(b2b({ commitment_months: 12 }), 2));
     expect(r).toEqual({ upfront: 0, commitment: null, index_clause: true });
-    // Deposits demanded by underwriting are not a preference the buyer can resist.
-    const forced = resistedLevers([buyer(b2b(), 1), seller(b2b({ net_days: 0, upfront_pct: 1 }), 1, "ESCROW_REQUIRED")], buyer(b2b(), 2));
+    // Prepayment demanded by underwriting are not a preference the buyer can resist.
+    const forced = resistedLevers([buyer(b2b(), 1), seller(b2b({ net_days: 0, upfront_pct: 1 }), 1, "PREPAYMENT_REQUIRED")], buyer(b2b(), 2));
     expect(forced.upfront).toBeNull();
   });
 });
@@ -347,9 +341,9 @@ describe("negotiation memory", () => {
 
   it("recalls a brief for the strategist and writes structured facts with no private numbers", async () => {
     const memory = new FakeMemory();
-    const relationship = relationshipOf(FRAME_PROFILE.buyer_id);
-    const { responses } = await negotiate(FRAME_PROFILE, m, { market, relationship, memory });
-    expect(memory.queries[0]).toMatchObject({ buyer_id: FRAME_PROFILE.buyer_id, group_id: "grp_acme" });
+    const relationship = relationshipOf(FRAME().buyer_id);
+    const { responses } = await negotiate(FRAME(), m, { market, relationship, memory });
+    expect(memory.queries[0]).toMatchObject({ buyer_id: FRAME().buyer_id, group_id: "grp_acme" });
     const counter = responses.find((r) => r.decision.outcome === "COUNTER")!;
     expect(counter.decision.memory).toMatchObject({ recalled: true });
     expect(counter.decision.memory!.brief_chars).toBeGreaterThan(0);
@@ -358,7 +352,7 @@ describe("negotiation memory", () => {
     expect(memory.facts.some((f) => f.includes(relationship.quarters.at(-2)!.quarter))).toBe(true);
     expect(memory.facts.some((f) => f.includes("signed deal"))).toBe(true);
     const econ = resolveItem(m.items[GW]!, market, NOW);
-    const privateNumbers = [m.items[GW]!.floor, m.items[GW]!.unit_cost, econ.unit_cost, econ.floor, m.b2b.group_credit_limit].map((c) => (c / 100).toFixed(2));
+    const privateNumbers = [m.items[GW]!.floor, m.items[GW]!.unit_cost, econ.unit_cost, econ.floor, m.group_credit_limit].map((c) => (c / 100).toFixed(2));
     for (const f of memory.facts) for (const n of privateNumbers) expect(f, f).not.toContain(n.replace(/\B(?=(\d{3})+(?!\d))/g, ","));
     for (const f of memory.facts) for (const feed of Object.values(market.feeds)) expect(f).not.toContain(feed.partner ?? "\u0000");
   });

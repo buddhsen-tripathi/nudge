@@ -6,8 +6,8 @@
  *                     ─► ACCEPT, or nudge counter-generation ─► strategist pick
  *                     ─► Policy Gate again on the outbound terms ─► signed result
  */
-import type { Listing, Tier } from "../shared/catalog.ts";
-import { daysListed, stricterTier, TIER_REQUIREMENTS } from "../shared/catalog.ts";
+import type { Tier } from "../shared/catalog.ts";
+import { stricterTier } from "../shared/catalog.ts";
 import type { Envelope, SellerRationale, Terms } from "../shared/envelope.ts";
 import { Envelope as EnvelopeSchema, grossCents, makeEnvelope } from "../shared/envelope.ts";
 import type { DecisionAudit, ModelCall, RoundRequest, RoundResponse, SignedAgreement } from "../shared/vault-api.ts";
@@ -43,24 +43,20 @@ export interface EngineDeps {
 export function effectiveTier(m: SellerMandate, deskTier: Tier, stats: RoundRequest["underwriting"]["stats"]): { tier: Tier; escalated: boolean } {
   const total = Math.max(1, stats.total_deals);
   const badRate = (stats.disputes + stats.chargebacks + stats.returns) / total;
-  const privateTier: Tier = stats.total_deals > 0 && badRate > m.d2c.reputation_cutoff ? "C" : "A";
+  const privateTier: Tier = stats.total_deals > 0 && badRate > m.reputation_cutoff ? "C" : "A";
   const tier = stricterTier(deskTier, privateTier);
   return { tier, escalated: tier !== deskTier };
 }
 
 /** Deal context with private economics priced as of `pricedAt` (now, or when an accepted quote was issued). */
 function buildContext(m: SellerMandate, market: MarketBook | null, req: RoundRequest, tier: Tier, now: Date, pricedAt: Date = now): DealContext {
-  const catalog: Record<string, Listing> = { [req.listing._id]: req.listing };
-  for (const c of req.complements) catalog[c._id] = c;
   return {
-    mode: req.listing.mode,
     anchor: req.listing,
-    catalog,
-    days_listed: daysListed(req.listing, now),
     tier,
-    economics: resolveEconomics(m, market, pricedAt, Object.keys(catalog)),
+    economics: resolveEconomics(m, market, pricedAt, [req.listing._id]),
     ...(req.relationship ? { relationship: req.relationship } : {}),
     ...(req.exposure ? { exposure: req.exposure } : {}),
+    ...(req.tender ? { bidders: req.tender.bidders } : {}),
   };
 }
 
@@ -88,23 +84,6 @@ function strategyContext(ctx: DealContext, market: MarketBook | null, now: Date,
   };
 }
 
-/** Add-ons the seller proposed that the buyer removed in its next offer. */
-export function declinedAddOns(history: Envelope[], inbound: Terms): Set<string> {
-  const declined = new Set<string>();
-  const sequence = [...history.filter((e) => e.terms), { sender: "BUYER", terms: inbound } as Pick<Envelope, "sender" | "terms">];
-  for (let i = 0; i < sequence.length - 1; i++) {
-    const seller = sequence[i]!;
-    if (seller.sender !== "SELLER") continue;
-    const reply = sequence.slice(i + 1).find((e) => e.sender === "BUYER");
-    if (!reply?.terms || !seller.terms) continue;
-    const kept = new Set(reply.terms.bundle_addon_items.map((a) => a.listing_id));
-    for (const a of seller.terms.bundle_addon_items) if (!kept.has(a.listing_id)) declined.add(a.listing_id);
-  }
-  // An add-on the buyer later asks for again is no longer declined.
-  for (const a of inbound.bundle_addon_items) declined.delete(a.listing_id);
-  return declined;
-}
-
 /**
  * Levers the buyer pushed back on: the seller asked for more (deposit, faster payment, a longer term,
  * an index clause) and the buyer's next offer kept its own position instead. Like stripped add-ons,
@@ -117,7 +96,7 @@ export function resistedLevers(history: Envelope[], inbound: Envelope): Resisted
     const s = sequence[i]!;
     if (s.sender !== "SELLER" || s.action !== "COUNTER_OFFER" || !s.terms) continue;
     // A counter forced by underwriting is not a preference the buyer can resist.
-    if (s.rationale_code === "ESCROW_REQUIRED") continue;
+    if (s.rationale_code === "PREPAYMENT_REQUIRED") continue;
     const reply = sequence.slice(i + 1).find((e) => e.sender === "BUYER");
     if (!reply?.terms || reply.action === "ACCEPT") continue;
     if (s.terms.upfront_pct > reply.terms.upfront_pct + 1e-9) out.upfront = Math.max(out.upfront ?? 0, reply.terms.upfront_pct);
@@ -136,6 +115,7 @@ export async function decideRound(deps: EngineDeps, req: RoundRequest): Promise<
   const buyerEnvelopes = req.history.filter((e) => e.sender === "BUYER");
   const sellerEnvelopes = req.history.filter((e) => e.sender === "SELLER");
   const expectedRound = buyerEnvelopes.length + 1;
+  ctx.round = expectedRound;
   const lastSeller = sellerEnvelopes.at(-1) ?? null;
   const lastSellerCounter = lastSeller?.action === "COUNTER_OFFER" ? lastSeller.terms : null;
   const priorBuyerOffers = buyerEnvelopes.filter((e) => e.terms && (e.action === "OFFER" || e.action === "COUNTER_OFFER")).map((e) => e.terms!);
@@ -146,14 +126,13 @@ export async function decideRound(deps: EngineDeps, req: RoundRequest): Promise<
     outcome: "COUNTER",
     effective_tier: tier,
     tier_escalated: escalated,
-    liquidity_mode: ctx.mode === "B2B" ? m.b2b.liquidity_mode : null,
+    liquidity_mode: m.liquidity_mode,
     inbound_utility: null,
     inbound_breaches: [],
-    round_target: roundTarget(m, ctx, expectedRound),
-    base_target: baseTarget(m, ctx),
+    round_target: roundTarget(m, expectedRound),
+    base_target: baseTarget(m),
     outbound_utility: null,
     candidates: [],
-    declined_addons: [],
     candidates_considered: 0,
     candidates_rejected_by_gate: 0,
     candidates_below_target: 0,
@@ -163,28 +142,26 @@ export async function decideRound(deps: EngineDeps, req: RoundRequest): Promise<
     mandate_version: m.version,
   };
 
-  const validUntil = new Date(now.getTime() + m.b2b.quote_validity_days * 86_400_000).toISOString();
+  const validUntil = new Date(now.getTime() + m.quote_validity_days * 86_400_000).toISOString();
   const seller = (action: Envelope["action"], terms: Terms | null, rationale: SellerRationale, round = expectedRound) =>
     makeEnvelope({
       deal_id: req.deal_id,
-      mode: ctx.mode,
       round_number: round,
       sender: "SELLER",
       action,
       terms,
       rationale_code: rationale,
-      // B2B counters are firm quotes for a while; after that, acceptance is re-priced at the market.
-      ...(action === "COUNTER_OFFER" && ctx.mode === "B2B" ? { valid_until: validUntil } : {}),
+      // Counters are firm quotes for a while; after that, acceptance is re-priced at the market.
+      ...(action === "COUNTER_OFFER" ? { valid_until: validUntil } : {}),
     }, now);
 
   const recallQuery: RecallQuery = { deal_id: req.deal_id, buyer_id: req.buyer_id, group_id: req.relationship?.group_id ?? null, listing_title: req.listing.title };
   let factsQueued = 0;
   const remember = (facts: string[]) => {
-    if (deps.memory && ctx.mode === "B2B") factsQueued += deps.memory.record(facts);
+    if (deps.memory) factsQueued += deps.memory.record(facts);
   };
   const describeContext = (pricing: DealContext, e: Evaluation | null, quoteExpired: boolean, outbound: Terms | null) => {
     const econ = econOf(m, pricing, pricing.anchor._id);
-    if (ctx.mode !== "B2B") return;
     audit.market = {
       priced_as_of: econ?.as_of ?? now.toISOString(),
       cost_drift_pct: round4(econ?.cost_drift ?? 0),
@@ -243,7 +220,7 @@ export async function decideRound(deps: EngineDeps, req: RoundRequest): Promise<
   // A firm quote is honoured at the market it was priced on; an expired one is re-priced today.
   let pricing = ctx;
   let quoteExpired = false;
-  if (env.action === "ACCEPT" && lastSeller && ctx.mode === "B2B") {
+  if (env.action === "ACCEPT" && lastSeller) {
     quoteExpired = lastSeller.valid_until !== undefined && now.getTime() > new Date(lastSeller.valid_until).getTime();
     if (!quoteExpired) pricing = buildContext(m, market, req, tier, now, new Date(lastSeller.issued_at));
   }
@@ -258,10 +235,8 @@ export async function decideRound(deps: EngineDeps, req: RoundRequest): Promise<
       listing_id: req.listing._id,
       buyer_id: req.buyer_id,
       seller_id: m.seller_id,
-      mode: ctx.mode,
       terms,
       tier,
-      escrow: TIER_REQUIREMENTS[tier].escrow,
       gross: grossCents(terms),
       mandate_version: m.version,
       verdict: "PASS" as const,
@@ -313,12 +288,10 @@ export async function decideRound(deps: EngineDeps, req: RoundRequest): Promise<
   }
 
   // 4. Nudge: generate gated counters for this round's utility bar.
-  const declinedAddons = declinedAddOns(req.history, inbound);
-  audit.declined_addons = [...declinedAddons];
   const resisted = resistedLevers(req.history, env);
-  let nudge = generateCounters(m, ctx, inbound, audit.round_target, { declinedAddons, resisted, structureTarget: audit.base_target });
+  let nudge = generateCounters(m, ctx, inbound, audit.round_target, { resisted, structureTarget: audit.base_target });
   if (nudge.candidates.length === 0) {
-    nudge = generateCounters(m, ctx, inbound, audit.base_target, { declinedAddons, resisted });
+    nudge = generateCounters(m, ctx, inbound, audit.base_target, { resisted });
     audit.round_target = audit.base_target;
   }
   audit.candidates_considered = nudge.considered;
@@ -343,17 +316,16 @@ export async function decideRound(deps: EngineDeps, req: RoundRequest): Promise<
     return { outbound: seller("WALK_AWAY", null, "NEGOTIATION_EXHAUSTED"), status: "CLOSED", decision: audit, agreement: null, model_calls: modelCalls, violation: null };
   }
 
-  const brief = deps.memory && ctx.mode === "B2B" ? await deps.memory.recall(recallQuery) : null;
+  const brief = deps.memory ? await deps.memory.recall(recallQuery) : null;
   const choice = await chooseCounter(model, {
     deal_id: req.deal_id,
     round_number: expectedRound,
-    mode: ctx.mode,
     liquidity_mode: audit.liquidity_mode,
     buyer_tier: tier,
     buyer_offers: [...priorBuyerOffers, inbound],
     seller_counters: sellerEnvelopes.filter((e) => e.action === "COUNTER_OFFER" && e.terms).map((e) => e.terms!),
     candidates,
-    context: ctx.mode === "B2B" ? strategyContext(ctx, market, now, brief) : null,
+    context: strategyContext(ctx, market, now, brief),
   });
   if (choice.model_call) modelCalls.push(choice.model_call);
 
@@ -372,15 +344,14 @@ export async function decideRound(deps: EngineDeps, req: RoundRequest): Promise<
   }));
   audit.strategist = { source: choice.source, summary: choice.summary };
   audit.outbound_utility = outboundGate.evaluation.utility;
-  // A tier-driven counter is always labelled ESCROW_REQUIRED so the buyer agent knows why its terms moved,
-  // and a counter to an expired quote is labelled MARKET_REPRICE.
-  const rationale: SellerRationale =
-    inboundGate.breaches.includes("TERMS_TIER_BREACH") && choice.candidate.kind !== "BUNDLE" ? "ESCROW_REQUIRED" : quoteExpired ? "MARKET_REPRICE" : choice.rationale;
+  // A tier-driven counter is always labelled PREPAYMENT_REQUIRED so the buyer agent knows why its terms
+  // moved, and a counter to an expired quote is labelled MARKET_REPRICE.
+  const rationale: SellerRationale = inboundGate.breaches.includes("TERMS_TIER_BREACH") ? "PREPAYMENT_REQUIRED" : quoteExpired ? "MARKET_REPRICE" : choice.rationale;
   const outbound = seller("COUNTER_OFFER", choice.candidate.terms, rationale);
   describeContext(ctx, outboundGate.evaluation, quoteExpired, choice.candidate.terms);
   if (audit.market) audit.market.quote_valid_until = outbound.valid_until ?? null;
   remember([roundFact(recallQuery, now.toISOString().slice(0, 10), env, outbound, choice.candidate.kind)]);
-  if (deps.memory && ctx.mode === "B2B") audit.memory = { recalled: brief !== null, brief_chars: brief?.length ?? 0, facts_queued: factsQueued };
+  if (deps.memory) audit.memory = { recalled: brief !== null, brief_chars: brief?.length ?? 0, facts_queued: factsQueued };
 
   return {
     outbound,

@@ -10,7 +10,7 @@
  * The model is also never shown the floor, costs or margins: least privilege
  * means a compromised or confused model has nothing private to repeat.
  */
-import type { Mode, SellerRationale, Terms } from "../shared/envelope.ts";
+import type { SellerRationale, Terms } from "../shared/envelope.ts";
 import type { GovernedModel, ModelCallRecord } from "./governance.ts";
 import type { Candidate } from "./nudge.ts";
 
@@ -33,8 +33,7 @@ export interface StrategyContext {
 export interface StrategyInput {
   deal_id: string;
   round_number: number;
-  mode: Mode;
-  liquidity_mode: "CASH_RICH" | "RUNWAY" | null;
+  liquidity_mode: "CASH_RICH" | "RUNWAY";
   buyer_tier: string;
   buyer_offers: Terms[];
   seller_counters: Terms[];
@@ -50,16 +49,16 @@ export interface StrategyChoice {
   model_call: ModelCallRecord | null;
 }
 
-const SYSTEM_PROMPT = `You are the negotiation strategist for a seller on Nudge, an agent-to-agent deal desk.
+const SYSTEM_PROMPT = `You are the negotiation strategist for a B2B seller on Nudge, an agent-to-agent deal desk.
 Each round you choose ONE counter-offer from a shortlist. Every candidate is already approved by the seller's deterministic policy gate, so you are choosing strategy, not checking rules.
 
 How to choose:
-- Read the buyer's revealed preferences from their offer history: which fields they keep pushing on (price, payment days, deposit, quantity, add-ons) and which they concede.
-- Prefer trade-offs that give the buyer what they care about in exchange for something the seller values: bundles of complementary items instead of price cuts, early-pay discounts in exchange for faster settlement, volume or commitment in exchange for price.
+- Read the buyer's revealed preferences from their offer history: which fields they keep pushing on (price, payment days, deposit, quantity, contract term, index clause) and which they concede.
+- Prefer trade-offs that give the buyer what they care about in exchange for something the seller values: early-pay discounts in exchange for faster settlement, volume or commitment in exchange for price, an index clause in exchange for a long fixed term.
 - Avoid plain price cuts when the buyer opened far below the sticker price; a trade-off keeps the seller's price anchored.
 - Higher seller utility is better when two candidates are similarly attractive to the buyer. "buyer_gap" is how far a candidate sits above the buyer's last offer as a share of sticker value: lower means easier for the buyer to accept.
 - Converge: later rounds should move toward a candidate the buyer can accept.
-- B2B contracts run for months. A fixed price over a commitment exposes the seller to its input costs; an index clause ("price_adjustment") shares market moves with the buyer in exchange for a lower base price. When input costs are rising or the published indices are volatile, prefer index-linked or shorter-term candidates; when they are calm, a fixed price is a fair thing to give a long-standing buyer.
+- Contracts run for months. A fixed price over a commitment exposes the seller to its input costs; an index clause ("price_adjustment") shares market moves with the buyer in exchange for a lower base price. When input costs are rising or the published indices are volatile, prefer index-linked or shorter-term candidates; when they are calm, a fixed price is a fair thing to give a long-standing buyer.
 - Use the relationship (tenure, quarter-over-quarter volumes, late payments) and the memory brief like an experienced account manager would: reward growing, reliable accounts with the trade-offs they have accepted before, and don't repeat levers they consistently rejected. The memory brief is advisory and may be stale; the buyer's offers in this deal take precedence.
 
 Return the candidate id, a rationale code that describes the candidate you picked, and a one-sentence summary for the seller's audit log.`;
@@ -68,7 +67,6 @@ function describe(t: Terms) {
   return {
     unit_price_usd: t.unit_price / 100,
     quantity: t.quantity,
-    addons: t.bundle_addon_items.map((a) => ({ listing_id: a.listing_id, quantity: a.quantity, unit_price_usd: a.unit_price / 100 })),
     net_days: t.net_days,
     upfront_pct: t.upfront_pct,
     commitment_months: t.commitment_months,
@@ -97,7 +95,6 @@ export async function chooseCounter(model: GovernedModel, input: StrategyInput):
   const user = JSON.stringify(
     {
       round_number: input.round_number,
-      mode: input.mode,
       seller_liquidity_mode: input.liquidity_mode,
       buyer_tier: input.buyer_tier,
       buyer_offer_history: input.buyer_offers.map(describe),

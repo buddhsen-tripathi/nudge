@@ -1,23 +1,22 @@
 /**
- * What-if negotiation simulator for the seller (owner only).
+ * What-if negotiation simulator (owner only).
  *
- * Runs a scripted buyer agent against the real round engine with the vault's current mandate and
+ * Runs a buyer persona's agent against the real round engine with the vault's current mandate and
  * market book, plus a scenario applied to this run only: knob changes, an input-price shock, capacity
- * already committed this quarter, open credit across the buyer's group, a different opening offer.
+ * already booked this quarter, open credit across the buyer's group.
  *
  * Nothing persists: no desk, no database, no memory writes, and agreements are signed with a
  * throwaway key so a simulated agreement can never verify against the vault's pinned key.
  */
 import { z } from "zod";
-import type { BuyerProfile } from "../shared/buyer-agent.ts";
-import { ACME_PROFILE, FRAME_PROFILE, newBuyerState, nextBuyerEnvelope, VOLT_PROFILE } from "../shared/buyer-agent.ts";
+import { BuyerAgentConfig, newBuyerState, nextBuyerEnvelope } from "../shared/buyer-agent.ts";
+import { BuyerStats, Listing, Tier } from "../shared/catalog.ts";
 import type { Envelope, Terms } from "../shared/envelope.ts";
-import { buildRelationship, ordersFromHistory, quarterOf } from "../shared/relationship.ts";
-import { seedListings, SEED_BUYERS, statsFromHistory } from "../shared/seed-data.ts";
+import type { SimulationInput, SimulationResult, SimulationRound } from "../shared/owner-api.ts";
+import { quarterOf } from "../shared/relationship.ts";
 import { canonicalJson, toHex } from "../shared/signing.ts";
-import { underwrite } from "../shared/underwriting.ts";
-import type { SimPersona, SimulationResult, SimulationRound } from "../shared/owner-api.ts";
 import type { Exposure } from "../shared/vault-api.ts";
+import { Relationship } from "../shared/vault-api.ts";
 import { decideRound } from "./engine.ts";
 import { GovernedModel } from "./governance.ts";
 import type { VaultSigner } from "./keys.ts";
@@ -26,45 +25,32 @@ import { applyPatch, MandatePatch } from "./mandate.ts";
 import type { MarketBook } from "./market.ts";
 import { addObservation, priceAt, resolveItem } from "./market.ts";
 
-/** Scripted buyer personas the simulator can play (same agents as the demos and tests). */
-export const SIM_PERSONAS = {
-  acme_spot: ACME_PROFILE,
-  frame_12m: FRAME_PROFILE,
-  volt_credit: VOLT_PROFILE,
-} as const satisfies Record<SimPersona, BuyerProfile>;
-export type { SimPersona, SimulationResult, SimulationRound } from "../shared/owner-api.ts";
+export type { SimulationResult, SimulationRound } from "../shared/owner-api.ts";
 
 export const SimulationRequest = z.object({
-  persona: z.enum(["acme_spot", "frame_12m", "volt_credit"]),
-  /** Use the buyer group's verified order history (tenure, QoQ, loyalty) or treat it as a first deal. */
-  history: z.enum(["verified", "none"]).default("verified"),
-  /** Change the buyer's opening offer and limits. */
-  buyer: z
-    .object({
-      quantity: z.number().int().min(1).max(100_000).optional(),
-      commitment_months: z.number().int().min(0).max(36).optional(),
-      accepts_index_clause: z.boolean().optional(),
-      /** Most the buyer will pay per unit (present value), minor units. */
-      max_effective_unit: z.number().int().min(1).optional(),
-    })
-    .default({}),
+  buyer: z.object({ buyer_id: z.string(), config: BuyerAgentConfig }),
+  listing: Listing,
+  underwriting: z.object({ tier: Tier, stats: BuyerStats }),
+  relationship: Relationship.nullable().default(null),
+  group_members: z.array(z.string()).default([]),
   scenario: z
     .object({
       /** Knob overrides for this run only. */
       mandate: MandatePatch.optional(),
       /** Every partner and index input moves by this share, as of now (e.g. 0.2 = +20%). */
       input_shock_pct: z.number().min(-0.5).max(2).default(0),
-      /** Share of this quarter's capacity already committed to other deals. */
-      capacity_used_pct: z.number().min(0).max(1.5).default(0),
+      /** Units of this listing already committed this quarter. */
+      committed_units: z.number().int().min(0).default(0),
       /** Invoiced, unpaid balance across the buyer's group, minor units. */
       group_open_credit: z.number().int().min(0).default(0),
     })
-    .default({ input_shock_pct: 0, capacity_used_pct: 0, group_open_credit: 0 }),
+    .default({ input_shock_pct: 0, committed_units: 0, group_open_credit: 0 }),
   strategist: z.enum(["deterministic", "llm"]).default("deterministic"),
 });
 export type SimulationRequest = z.infer<typeof SimulationRequest>;
-/** What the browser sends (defaults optional). */
-export type SimulationInput = z.input<typeof SimulationRequest>;
+export type { SimulationInput };
+/** Compile-time check: the console's request type stays assignable to what the vault parses. */
+export const _wireCompatible = (input: SimulationInput): z.input<typeof SimulationRequest> => input;
 
 async function throwawaySigner(): Promise<VaultSigner> {
   const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
@@ -87,51 +73,17 @@ export async function simulate(
   now = new Date(),
 ): Promise<SimulationResult> {
   const started = performance.now();
-  const p: BuyerProfile = SIM_PERSONAS[req.persona];
   const mandate = req.scenario.mandate ? applyPatch(base.mandate, req.scenario.mandate) : base.mandate;
   const market = base.market ? shockBook(base.market, req.scenario.input_shock_pct, now) : null;
   const model = req.strategist === "llm" ? base.model : new GovernedModel({ NUDGE_STRATEGIST: "deterministic" });
   const signer = await throwawaySigner();
-
-  const listings = seedListings(now);
-  const listing = listings.find((l) => l._id === p.listing_id)!;
-  const complements = listings.filter((l) => listing.complement_ids.includes(l._id));
-  const buyer = SEED_BUYERS.find((x) => x._id === p.buyer_id)!;
-  const uw = underwrite(statsFromHistory(buyer.history));
-  const members = buyer.group_id ? SEED_BUYERS.filter((x) => x.group_id === buyer.group_id) : [buyer];
-  const relationship =
-    req.history === "verified"
-      ? buildRelationship(
-          members.flatMap((x) => ordersFromHistory(x.history, mandate.seller_id, now)),
-          now,
-          { group_id: buyer.group_id ?? null, group_name: buyer.group_name ?? null },
-        )
-      : null;
-
-  const b = req.buyer;
-  const opening: Terms = {
-    ...p.opening,
-    ...(b.quantity !== undefined ? { quantity: b.quantity } : {}),
-    ...(b.commitment_months !== undefined ? { commitment_months: b.commitment_months } : {}),
-  };
-  if (p.prefs.kind !== "B2B") throw new Error("simulator plays B2B buyers only");
-  const profile: BuyerProfile = {
-    ...p,
-    opening,
-    prefs: {
-      ...p.prefs,
-      max_commitment_months: Math.max(p.prefs.max_commitment_months, opening.commitment_months),
-      ...(b.accepts_index_clause !== undefined ? { accepts_index_clause: b.accepts_index_clause } : {}),
-      ...(b.max_effective_unit !== undefined ? { max_effective_unit: b.max_effective_unit } : {}),
-    },
-  };
-
-  const capacity = mandate.b2b.capacity_per_quarter[listing._id];
+  const listing = req.listing;
+  const profile = { buyer_id: req.buyer.buyer_id, config: { ...req.buyer.config, listing_id: listing._id } };
   const exposure: Exposure = {
     quarter: quarterOf(now),
     group_open_credit: req.scenario.group_open_credit,
-    group_members: members.map((x) => x._id),
-    listing_committed_units: capacity ? Math.round(capacity * req.scenario.capacity_used_pct) : 0,
+    group_members: req.group_members,
+    listing_committed_units: req.scenario.committed_units,
   };
 
   const dealId = `deal_sim${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
@@ -149,13 +101,12 @@ export async function simulate(
       { mandate, model, signer, market, memory: null, now },
       {
         deal_id: dealId,
-        buyer_id: p.buyer_id,
+        buyer_id: profile.buyer_id,
         listing,
-        complements,
-        underwriting: { tier: uw.tier, stats: uw.stats },
+        underwriting: req.underwriting,
         inbound,
         history: [...history],
-        ...(relationship ? { relationship } : {}),
+        ...(req.relationship ? { relationship: req.relationship } : {}),
         exposure,
       },
     );
@@ -170,31 +121,28 @@ export async function simulate(
   }
 
   const econ = mandate.items[listing._id];
-  const economics = econ
-    ? (() => {
-        const scenario = resolveItem(econ, market, now);
-        const baseline = resolveItem(base.mandate.items[listing._id] ?? econ, base.market, now);
-        return {
-          unit_cost: scenario.unit_cost,
-          floor: scenario.floor,
-          baseline_unit_cost: baseline.unit_cost,
-          baseline_floor: baseline.floor,
-          cost_vol: scenario.cost_vol,
-          cost_trend: scenario.cost_trend,
-        };
-      })()
-    : null;
+  const scenarioEcon = econ ? resolveItem(econ, market, now) : null;
+  const baselineEcon = econ ? resolveItem(base.mandate.items[listing._id] ?? econ, base.market, now) : null;
 
   return {
-    persona: req.persona,
-    buyer_id: p.buyer_id,
+    buyer_id: profile.buyer_id,
     listing_id: listing._id,
-    tier: uw.tier,
-    relationship,
+    tier: rounds[0]?.decision.effective_tier ?? req.underwriting.tier,
+    relationship: req.relationship,
     outcome,
     rounds,
     final_terms: finalTerms,
-    economics,
+    economics:
+      scenarioEcon && baselineEcon
+        ? {
+            unit_cost: scenarioEcon.unit_cost,
+            floor: scenarioEcon.floor,
+            baseline_unit_cost: baselineEcon.unit_cost,
+            baseline_floor: baselineEcon.floor,
+            cost_vol: scenarioEcon.cost_vol,
+            cost_trend: scenarioEcon.cost_trend,
+          }
+        : null,
     model_calls: modelCalls,
     mandate_version: mandate.version,
     elapsed_ms: Math.round(performance.now() - started),

@@ -31,12 +31,16 @@ export const DEFAULT_POLICY: GovernancePolicy = {
     "openai/gpt-5.5",
     "google/gemini-3.5-flash",
   ],
-  default_model: "anthropic/claude-opus-5.5",
+  default_model: "anthropic/claude-sonnet-5.5",
   max_tokens_per_deal: 40_000,
   max_calls_per_deal: 16,
   call_timeout_ms: 20_000,
   max_output_tokens: 2_000,
 };
+
+/** Analyst-agent conversations: total tokens per conversation and per-call timeout (longer: it streams prose). */
+const AGENT_TOKEN_BUDGET = 400_000;
+const AGENT_CALL_TIMEOUT_MS = 90_000;
 
 export interface ModelCallRecord {
   deal_id: string;
@@ -129,6 +133,41 @@ export class GovernedModel {
 
   usageFor(dealId: string) {
     return this.usage.get(dealId) ?? { tokens: 0, calls: 0 };
+  }
+
+  /**
+   * Streamed chat for the operator's analyst agent: same route, allowlist and timeout as negotiation calls, plus a
+   * token budget per conversation. Yields raw chunks; returns nothing when model reasoning is disabled.
+   */
+  async *chatStream(req: {
+    session: string;
+    messages: OpenAI.Chat.ChatCompletionMessageParam[];
+    tools?: OpenAI.Chat.ChatCompletionTool[];
+    max_output_tokens?: number;
+  }): AsyncGenerator<OpenAI.Chat.ChatCompletionChunk> {
+    if (!this.client) throw new Error("model reasoning is disabled on this vault (no model route)");
+    const key = `agent:${req.session}`;
+    const used = this.usageFor(key);
+    if (used.tokens >= AGENT_TOKEN_BUDGET) throw new Error(`conversation budget used (${used.tokens} tokens); clear the chat to start over`);
+    const stream = await this.client.chat.completions.create(
+      {
+        model: this.model,
+        messages: req.messages,
+        ...(req.tools?.length ? { tools: req.tools } : {}),
+        max_completion_tokens: req.max_output_tokens ?? 1_800,
+        temperature: 0.3,
+        stream: true,
+        stream_options: { include_usage: true },
+      },
+      { timeout: AGENT_CALL_TIMEOUT_MS },
+    );
+    let tokens = 0;
+    for await (const chunk of stream) {
+      if (chunk.usage) tokens = (chunk.usage.prompt_tokens ?? 0) + (chunk.usage.completion_tokens ?? 0);
+      yield chunk;
+    }
+    const now = this.usageFor(key);
+    this.usage.set(key, { tokens: now.tokens + tokens, calls: now.calls + 1 });
   }
 
   /** Run one structured-output call under policy. Never throws: failures come back as a record with no value. */

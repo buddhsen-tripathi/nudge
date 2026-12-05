@@ -3,6 +3,7 @@ import type { BuyerProfile } from "../shared/buyer-agent.ts";
 import { newBuyerState, nextBuyerEnvelope } from "../shared/buyer-agent.ts";
 import type { Envelope } from "../shared/envelope.ts";
 import { seedListings, SEED_BUYERS, statsFromHistory } from "../shared/seed-data.ts";
+import type { BuyerAgentConfig } from "../shared/buyer-agent.ts";
 import { underwrite } from "../shared/underwriting.ts";
 import type { Exposure, Relationship, RoundResponse } from "../shared/vault-api.ts";
 import { decideRound } from "./engine.ts";
@@ -25,6 +26,18 @@ export async function testSigner(): Promise<VaultSigner> {
 
 export const deterministicModel = () => new GovernedModel({ NUDGE_STRATEGIST: "deterministic" });
 
+/** A seeded buyer persona, optionally with its brief tweaked. */
+export function persona(buyerId: string, patch: Partial<BuyerAgentConfig> = {}): BuyerProfile {
+  const b = SEED_BUYERS.find((x) => x._id === buyerId);
+  if (!b) throw new Error(`no seeded buyer ${buyerId}`);
+  return { buyer_id: b._id, config: { ...b.agent, ...patch } };
+}
+
+export const ACME = () => persona("buyer_acme_robotics");
+export const FRAME = () => persona("buyer_acme_automation");
+export const VOLT = () => persona("buyer_volt_resale");
+export const HELIX = () => persona("buyer_helix_logistics");
+
 export interface NegotiateOptions {
   dealId?: string;
   signer?: VaultSigner;
@@ -39,8 +52,7 @@ export interface NegotiateOptions {
 
 export async function negotiate(profile: BuyerProfile, mandate: SellerMandate, opts: NegotiateOptions = {}) {
   const listings = seedListings(NOW);
-  const listing = listings.find((l) => l._id === profile.listing_id)!;
-  const complements = listings.filter((l) => listing.complement_ids.includes(l._id));
+  const listing = listings.find((l) => l._id === profile.config.listing_id)!;
   const buyer = SEED_BUYERS.find((b) => b._id === profile.buyer_id)!;
   const uw = underwrite(statsFromHistory(buyer.history));
   const dealId = opts.dealId ?? "deal_test0000001";
@@ -59,7 +71,6 @@ export async function negotiate(profile: BuyerProfile, mandate: SellerMandate, o
         deal_id: dealId,
         buyer_id: profile.buyer_id,
         listing,
-        complements,
         underwriting: { tier: uw.tier, stats: uw.stats },
         inbound,
         history,
@@ -80,7 +91,7 @@ export function transcript(history: Envelope[]) {
   return history.map((e) => {
     const t = e.terms;
     const terms = t
-      ? `$${(t.unit_price / 100).toFixed(2)}×${t.quantity}${t.bundle_addon_items.map((a) => ` +${a.listing_id}@$${(a.unit_price / 100).toFixed(2)}`).join("")} net${t.net_days} up${t.upfront_pct} c${t.commitment_months} ${t.settlement_rail}${t.price_adjustment ? ` idx:${t.price_adjustment.index_id}@${t.price_adjustment.pass_through_pct}` : ""}`
+      ? `$${(t.unit_price / 100).toFixed(2)}×${t.quantity} net${t.net_days} up${t.upfront_pct} c${t.commitment_months} ${t.settlement_rail}${t.price_adjustment ? ` idx:${t.price_adjustment.index_id}@${t.price_adjustment.pass_through_pct}` : ""}`
       : "";
     return `R${e.round_number} ${e.sender.padEnd(6)} ${e.action.padEnd(13)} ${(e.rationale_code ?? "").padEnd(22)} ${terms}`;
   });
