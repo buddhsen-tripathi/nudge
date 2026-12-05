@@ -59,6 +59,8 @@ export function memoryConfig(env: Record<string, string | undefined>): { config:
   return { config: { url, apiKey, tenantId }, status: { enabled: true, provider: "cognee-cloud", host: new URL(url).host } };
 }
 
+const REMEMBER_BATCH = 90;
+
 export class CogneeMemory {
   readonly config: MemoryConfig;
   readonly timeoutMs: number;
@@ -104,13 +106,17 @@ export class CogneeMemory {
    * Ingest text and build the graph (add + cognify). Cognee Cloud runs this in the background and
    * answers `status: "running"`; pass `wait` to block until the dataset reports completed.
    */
+  /** Cognee takes at most 100 files per upload, so larger writes go in batches (each waited on when `wait` is set). */
   async remember(dataset: string, texts: string[], opts: { wait?: boolean; timeoutMs?: number } = {}): Promise<RememberResult> {
-    const form = new FormData();
-    form.set("datasetName", dataset);
-    for (const t of texts) form.append("raw_data", t);
-    const res = await this.call<RememberResult>("POST", "/remember", form, 180_000);
-    if (opts.wait && res.status === "running") {
-      res.status = await this.waitForDataset(res.dataset_id, opts.timeoutMs);
+    let res: RememberResult | null = null;
+    for (let i = 0; i < texts.length || !res; i += REMEMBER_BATCH) {
+      const form = new FormData();
+      form.set("datasetName", dataset);
+      for (const t of texts.slice(i, i + REMEMBER_BATCH)) form.append("raw_data", t);
+      res = await this.call<RememberResult>("POST", "/remember", form, 180_000);
+      if (opts.wait && res.status === "running") {
+        res.status = await this.waitForDataset(res.dataset_id, opts.timeoutMs);
+      }
     }
     return res;
   }
@@ -139,6 +145,11 @@ export class CogneeMemory {
       ...(opts.datasets ? { datasets: opts.datasets } : {}),
       ...(opts.topK ? { top_k: opts.topK } : {}),
     });
+  }
+
+  /** The dataset's knowledge graph: entities and the relations Cognee extracted between them. */
+  graph(datasetId: string): Promise<{ nodes: Array<{ id: string; label: string; type: string; properties?: Record<string, unknown> }>; edges: Array<{ source: string; target: string; label: string }> }> {
+    return this.call("GET", `/datasets/${encodeURIComponent(datasetId)}/graph`);
   }
 
   deleteDataset(id: string): Promise<unknown> {
