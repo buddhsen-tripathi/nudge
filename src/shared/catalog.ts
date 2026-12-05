@@ -3,7 +3,7 @@
  * Nothing in this file is private: it is what a buyer can see on a listing.
  */
 import { z } from "zod";
-import { Mode, SettlementRail } from "./envelope.ts";
+import { SettlementRail } from "./envelope.ts";
 
 export const RateCardTier = z.object({ min_qty: z.number().int().min(1), unit_price: z.number().int().min(1) });
 export type RateCardTier = z.infer<typeof RateCardTier>;
@@ -11,19 +11,16 @@ export type RateCardTier = z.infer<typeof RateCardTier>;
 export const Listing = z.object({
   _id: z.string(),
   seller_id: z.string(),
-  mode: Mode,
   title: z.string(),
   sku: z.string(),
   category: z.string(),
   currency: z.literal("USD"),
-  /** Public sticker price (minor units). For B2B this is the 1-unit rate-card price. */
+  /** Public sticker price (minor units): the 1-unit rate-card price. */
   list_price: z.number().int().min(1),
-  /** B2B volume tiers; D2C listings have a single tier. */
+  /** Volume tiers. */
   rate_card: z.array(RateCardTier).min(1),
   inventory: z.number().int().min(0),
   listed_at: z.string().datetime(),
-  /** Complementary items the seller is willing to bundle with this listing. */
-  complement_ids: z.array(z.string()).default([]),
   accepted_rails: z.array(SettlementRail).min(1),
   /**
    * Published offer band, as a fraction of list price. Offers outside the band
@@ -31,11 +28,10 @@ export const Listing = z.object({
    */
   offer_band: z.object({ min_pct: z.number(), max_pct: z.number() }),
   /**
-   * B2B: public price indices the seller will link a contract price to (index clause). Publishing
+   * Public price indices the seller will link a contract price to (index clause). Publishing
    * which indices drive the product reveals nothing about cost shares or floors.
    */
-  price_indices: z.array(z.object({ id: z.string(), name: z.string() })).optional(),
-  image: z.string().optional(),
+  price_indices: z.array(z.object({ id: z.string(), name: z.string() })).default([]),
 });
 export type Listing = z.infer<typeof Listing>;
 
@@ -45,10 +41,6 @@ export function stickerPrice(listing: Pick<Listing, "rate_card">, quantity: numb
   let price = tiers[0]!.unit_price;
   for (const t of tiers) if (quantity >= t.min_qty) price = t.unit_price;
   return price;
-}
-
-export function daysListed(listing: Pick<Listing, "listed_at">, now = new Date()): number {
-  return Math.max(0, Math.floor((now.getTime() - new Date(listing.listed_at).getTime()) / 86_400_000));
 }
 
 // ---------------------------------------------------------------------------
@@ -76,13 +68,12 @@ export interface TierRequirement {
   min_upfront_pct: number;
   /** Longest open-credit window allowed on the remaining balance. */
   max_net_days: number;
-  escrow: "STANDARD" | "SPLIT_MILESTONE" | "PREFUNDED_100";
 }
 
 export const TIER_REQUIREMENTS: Record<Tier, TierRequirement> = {
-  A: { tier: "A", label: "Verified low-risk", min_upfront_pct: 0, max_net_days: 45, escrow: "STANDARD" },
-  B: { tier: "B", label: "New / unverified", min_upfront_pct: 0.5, max_net_days: 30, escrow: "SPLIT_MILESTONE" },
-  C: { tier: "C", label: "High-risk / flagged", min_upfront_pct: 1, max_net_days: 0, escrow: "PREFUNDED_100" },
+  A: { tier: "A", label: "Verified low-risk", min_upfront_pct: 0, max_net_days: 45 },
+  B: { tier: "B", label: "New / unverified", min_upfront_pct: 0.5, max_net_days: 30 },
+  C: { tier: "C", label: "High-risk / flagged", min_upfront_pct: 1, max_net_days: 0 },
 };
 
 export function stricterTier(a: Tier, b: Tier): Tier {

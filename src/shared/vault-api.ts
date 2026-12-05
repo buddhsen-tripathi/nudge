@@ -51,12 +51,13 @@ export const RoundRequest = z.object({
   deal_id: z.string(),
   buyer_id: z.string(),
   listing: Listing,
-  complements: z.array(Listing),
   underwriting: z.object({ tier: Tier, stats: BuyerStats }),
   inbound: z.unknown(),
   history: z.array(Envelope),
   relationship: Relationship.optional(),
   exposure: Exposure.optional(),
+  /** The buyer runs this as a competitive tender: how many suppliers were invited to quote. */
+  tender: z.object({ bidders: z.number().int().min(1).max(50) }).optional(),
 });
 export type RoundRequest = z.infer<typeof RoundRequest>;
 
@@ -65,10 +66,8 @@ export const Agreement = z.object({
   listing_id: z.string(),
   buyer_id: z.string(),
   seller_id: z.string(),
-  mode: z.enum(["D2C", "B2B"]),
   terms: Terms,
   tier: Tier,
-  escrow: z.enum(["STANDARD", "SPLIT_MILESTONE", "PREFUNDED_100"]),
   gross: z.number().int(),
   mandate_version: z.number().int(),
   verdict: z.literal("PASS"),
@@ -98,7 +97,7 @@ export interface DecisionAudit {
   outcome: "COUNTER" | "ACCEPT" | "CONFIRM" | "REJECT" | "WALK_AWAY" | "VIOLATION" | "CLOSED";
   effective_tier: Tier;
   tier_escalated: boolean;
-  liquidity_mode: "CASH_RICH" | "RUNWAY" | null;
+  liquidity_mode: "CASH_RICH" | "RUNWAY";
   /** Utility of the buyer's inbound terms, if any. */
   inbound_utility: number | null;
   inbound_breaches: string[];
@@ -107,8 +106,6 @@ export interface DecisionAudit {
   /** Utility breakdown of the outbound terms. */
   outbound_utility: { total: number; margin: number; cash: number; volume: number } | null;
   candidates: CandidateSummary[];
-  /** Add-ons the buyer stripped from an earlier counter (revealed preference). */
-  declined_addons: string[];
   candidates_considered: number;
   candidates_rejected_by_gate: number;
   candidates_below_target: number;
@@ -176,7 +173,7 @@ export interface RoundResponse {
 export interface VaultInfo {
   seller_id: string;
   public_key: string;
-  runtime: "archil-sandbox" | "local";
+  runtime: "archil-sandbox" | "local" | "cloudflare-workers";
   sandbox_id: string | null;
   model_route: string;
   model: string;

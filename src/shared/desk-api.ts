@@ -1,35 +1,34 @@
 /**
- * Response shapes of the desk's HTTP API (Cloudflare Worker), shared with
- * the web app.
+ * Request and response shapes of the desk's HTTP API (Cloudflare Worker), shared with the web app.
  *
  *  Buyer agents (public protocol), `Authorization: Bearer <buyer api key>`:
- *    GET  /api/v1/listings
- *    POST /api/v1/deals                      { listing_id }        → DealOpened
- *    POST /api/v1/deals/:id/envelopes        Envelope              → EnvelopeReply
- *    GET  /api/v1/deals/:id                                        → BuyerDealView
- *    POST /api/v1/deals/:id/escrow/fund      { amount }            → EscrowView
- *    POST /api/v1/deals/:id/escrow/confirm   (delivery / milestone)→ EscrowView
- *    POST /api/v1/deals/:id/escrow/pay-balance                     → EscrowView
+ *    GET    /api/v1/listings
+ *    POST   /api/v1/deals                  { listing_id }  → DealOpened
+ *    POST   /api/v1/deals/:id/envelopes    Envelope        → EnvelopeReply
+ *    GET    /api/v1/deals/:id                              → BuyerDealView
  *
- *  Seller owner console, `x-owner-key: <owner key>`:
- *    GET  /api/owner/overview                                      → Overview
- *    GET  /api/owner/deals/:id                                     → DealDetail
- *    POST /api/owner/deals/:id/escrow/advance                      → EscrowView
- *    POST /api/owner/demo/:scenario                                → DemoRun
- *    POST /api/owner/demo/reset                                    → { ok: true }
+ *  Seller console, `x-owner-key: <owner key>`:
+ *    GET    /api/owner/status                              → DeskStatus
+ *    GET    /api/owner/listings                            → Listing[]
+ *    GET    /api/owner/buyers                              → BuyerPersona[]
+ *    POST   /api/owner/buyers              PersonaInput    → PersonaCreated
+ *    PATCH  /api/owner/buyers/:id          PersonaPatch    → BuyerPersona
+ *    DELETE /api/owner/buyers/:id                          → { ok: true }
+ *    GET    /api/owner/network                             → NetworkView
+ *    GET    /api/owner/deals                               → DealSummary[]
+ *    GET    /api/owner/deals/:id                           → DealDetail
+ *    GET    /api/owner/audit                               → AuditView
  */
-import type { Listing, Tier, TierRequirement, UnderwritingResult } from "./catalog.ts";
-import type { Envelope, Mode, Terms } from "./envelope.ts";
-import type { DecisionAudit, ModelCall, Relationship, SignedAgreement, VaultInfo } from "./vault-api.ts";
+import { z } from "zod";
+import { BuyerAgentConfig } from "./buyer-agent.ts";
+import type { BuyerStats, Listing, Tier, TierRequirement, UnderwritingResult } from "./catalog.ts";
+import type { Envelope, Terms } from "./envelope.ts";
+import type { DecisionAudit, Exposure, ModelCall, Relationship, SignedAgreement, VaultInfo } from "./vault-api.ts";
 
 export type DealStatus = "NEGOTIATING" | "AGREED" | "CLOSED" | "TERMINATED";
 
-export const ESCROW_STATES = ["PROPOSED", "POLICY_VERIFIED", "FUNDS_LOCKED", "DELIVERY_CONFIRMED", "MILESTONE_ATTESTED", "SETTLED"] as const;
-export type EscrowState = (typeof ESCROW_STATES)[number] | "CANCELLED";
-
 export interface DealOpened {
   deal_id: string;
-  mode: Mode;
   listing: Listing;
   enforcement_tier: Tier;
   tier_requirements: TierRequirement;
@@ -38,43 +37,14 @@ export interface DealOpened {
 export interface EnvelopeReply {
   status: DealStatus;
   envelope: Envelope | null;
-  escrow_state: EscrowState | null;
-}
-
-export interface EscrowLedgerEntry {
-  type: "LOCK" | "RELEASE" | "BALANCE_PAYMENT" | "REFUND";
-  amount: number;
-  rail: string;
-  at: string;
-}
-
-export interface EscrowView {
-  deal_id: string;
-  state: EscrowState;
-  requirement: "STANDARD" | "SPLIT_MILESTONE" | "PREFUNDED_100";
-  mode: Mode;
-  gross: number;
-  /** Amount that must be locked before fulfilment. */
-  required_lock: number;
-  locked: number;
-  /** Remaining balance invoiced on net terms (0 when fully pre-funded). */
-  balance_due: number;
-  balance_due_at: string | null;
-  released: number;
-  ledger: EscrowLedgerEntry[];
-  /** Next allowed transition, if any. */
-  next: EscrowState | null;
-  history: Array<{ from: EscrowState | null; to: EscrowState; at: string; actor: string }>;
 }
 
 export interface BuyerDealView {
   deal_id: string;
   status: DealStatus;
-  mode: Mode;
   listing_id: string;
   enforcement_tier: Tier;
   envelopes: Envelope[];
-  escrow: EscrowView | null;
 }
 
 export interface DealSummary {
@@ -83,18 +53,15 @@ export interface DealSummary {
   listing_title: string;
   buyer_id: string;
   buyer_name: string;
-  mode: Mode;
+  group_id: string | null;
   status: DealStatus;
   tier: Tier;
   rounds: number;
-  /** Opening buyer offer and final/last terms, for the deal list. */
   opening: Terms | null;
   latest: Terms | null;
   gross: number | null;
-  escrow_state: EscrowState | null;
   violation: string | null;
-  scenario: string | null;
-  /** B2B: the seller's latest quote is firm until then; null once agreed or for D2C. */
+  /** The seller's latest quote is firm until then; null once the deal is over. */
   quote_valid_until: string | null;
   quote_expired: boolean;
   created_at: string;
@@ -137,57 +104,87 @@ export interface DealDetail {
   rounds: RoundRow[];
   agreement: SignedAgreement | null;
   agreement_verified: boolean;
-  escrow: EscrowView | null;
   audit: AuditRow[];
   audit_chain_valid: boolean;
   model_calls: ModelCall[];
   violations: ViolationRow[];
 }
 
-export interface BuyerSummary {
+// ---------------------------------------------------------------------------
+// Buyer personas
+// ---------------------------------------------------------------------------
+
+export const PersonaInput = z
+  .object({
+    name: z.string().trim().min(2).max(80),
+    /** Corporate group (shares relationship history and one credit line); null for a standalone buyer. */
+    group_name: z.string().trim().min(2).max(80).nullable(),
+    agent: BuyerAgentConfig,
+  })
+  .strict();
+export type PersonaInput = z.infer<typeof PersonaInput>;
+
+export const PersonaPatch = PersonaInput.partial().strict();
+export type PersonaPatch = z.infer<typeof PersonaPatch>;
+
+export interface BuyerPersona {
   _id: string;
   name: string;
-  kind: string;
   group_id: string | null;
   group_name: string | null;
+  agent: BuyerAgentConfig;
+  /** Network reputation: verified outcomes only, not editable from the console. */
+  stats: BuyerStats;
   underwriting: UnderwritingResult;
   /** Tenure and quarter-over-quarter history with this seller, group-wide. */
   relationship: Relationship;
+  /** Group credit in use and this quarter's capacity on the persona's listing. */
+  exposure: Exposure;
+  deals: { total: number; agreed: number; open: number; gross_agreed: number };
+}
+
+export interface PersonaCreated {
+  persona: BuyerPersona;
+  /** Shown once: the desk stores only its SHA-256. */
+  api_key: string;
+}
+
+// ---------------------------------------------------------------------------
+// Network, status, audit
+// ---------------------------------------------------------------------------
+
+export interface NetworkView {
+  quarter: string;
+  /** Units agreed this quarter per listing, across all buyers. */
+  committed_units: Record<string, number>;
+  groups: Array<{ group_id: string; group_name: string; members: string[]; open_credit: number }>;
+  /** Buyer → listing trade on this desk. */
+  edges: Array<{ buyer_id: string; listing_id: string; agreed_units: number; agreed_gross: number; open_deals: number }>;
+}
+
+export interface DeskStatus {
+  seller_id: string;
+  vault: (VaultInfo & { reachable: true; url: string }) | { reachable: false; url: string; error: string };
+  database: { ok: boolean; name: string; collections: Record<string, number> };
 }
 
 export interface ActivityRow extends AuditRow {
   deal_id: string;
 }
 
-export interface Overview {
-  seller_id: string;
-  vault: (VaultInfo & { reachable: true; url: string }) | { reachable: false; url: string; error: string };
-  database: { ok: boolean; name: string; collections: Record<string, number> };
-  listings: Listing[];
-  buyers: BuyerSummary[];
-  deals: DealSummary[];
-  violations: ViolationRow[];
-  /** Latest audit-chain records across all deals, newest first: what the desk is doing right now. */
+export interface AuditView {
   activity: ActivityRow[];
-  /** Escrows that still need a step (not SETTLED or CANCELLED), oldest first. */
-  open_escrows: EscrowView[];
+  /** Hash-chain check for the most recently active deals. */
+  chains: Array<{ deal_id: string; records: number; valid: boolean }>;
+  violations: ViolationRow[];
+  model_calls: ModelCall[];
   totals: {
     deals: number;
     agreed: number;
     gross_agreed: number;
-    violations_blocked: number;
+    violations: number;
     model_calls: number;
     model_tokens: number;
     avg_gate_latency_ms: number;
   };
-}
-
-export const DEMO_SCENARIOS = ["d2c-bundle", "b2b-liquidity", "underwriting", "adversarial"] as const;
-export type DemoScenario = (typeof DEMO_SCENARIOS)[number];
-
-export interface DemoRun {
-  scenario: DemoScenario;
-  deal_ids: string[];
-  headline: string;
-  steps: Array<{ label: string; ok: boolean; detail: string; deal_id?: string }>;
 }

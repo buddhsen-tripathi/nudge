@@ -17,11 +17,7 @@ export const ACTIONS = ["OFFER", "COUNTER_OFFER", "ACCEPT", "REJECT", "WALK_AWAY
 export const Action = z.enum(ACTIONS);
 export type Action = z.infer<typeof Action>;
 
-export const MODES = ["D2C", "B2B"] as const;
-export const Mode = z.enum(MODES);
-export type Mode = z.infer<typeof Mode>;
-
-export const SETTLEMENT_RAILS = ["INSTANT_WALLET", "INSTANT_BANK", "SCHEDULED_INVOICE"] as const;
+export const SETTLEMENT_RAILS = ["INSTANT_BANK", "SCHEDULED_INVOICE"] as const;
 export const SettlementRail = z.enum(SETTLEMENT_RAILS);
 export type SettlementRail = z.infer<typeof SettlementRail>;
 
@@ -35,17 +31,15 @@ export type NetDays = z.infer<typeof NetDays>;
  * buyer agent signal intent without free text.
  */
 export const SELLER_RATIONALES = [
-  "BUNDLE_NUDGE",
   "EARLY_PAY_INCENTIVE",
   "VOLUME_COMMITMENT",
   "TERMS_ADJUSTMENT",
   "PRICE_CONCESSION",
   "MARGIN_FLOOR_BOUND",
-  "ESCROW_REQUIRED",
+  "PREPAYMENT_REQUIRED",
   "TERMS_ACCEPTABLE",
   "MANDATE_VIOLATION",
   "NEGOTIATION_EXHAUSTED",
-  // B2B v2: long-dated contracts priced against partner and market inputs.
   "INDEX_LINKED_PRICING",
   "TENURE_RISK_PREMIUM",
   "MARKET_REPRICE",
@@ -62,17 +56,8 @@ const Id = z.string().regex(/^[a-z][a-z0-9_]{2,63}$/, "identifier must be lowerc
 const DealId = z.string().regex(/^deal_[a-z0-9]{8,40}$/, "deal_id must look like deal_<id>");
 const Cents = z.number().int().min(1).max(1_000_000_000);
 
-export const BundleAddon = z
-  .object({
-    listing_id: Id,
-    quantity: z.number().int().min(1).max(10_000),
-    unit_price: Cents,
-  })
-  .strict();
-export type BundleAddon = z.infer<typeof BundleAddon>;
-
 /**
- * Index-linked price adjustment clause (B2B). Over the contract term, the unit price moves by
+ * Index-linked price adjustment clause. Over the contract term, the unit price moves by
  * `pass_through_pct` of the index's change since signing, outside a dead band of `band_pct`.
  * The index must be one the listing publishes in `price_indices`.
  */
@@ -89,8 +74,7 @@ export type PriceAdjustment = z.infer<typeof PriceAdjustment>;
 export const Terms = z
   .object({
     unit_price: Cents,
-    quantity: z.number().int().min(1).max(100_000),
-    bundle_addon_items: z.array(BundleAddon).max(5).default([]),
+    quantity: z.number().int().min(1).max(50_000_000),
     net_days: NetDays,
     upfront_pct: z.number().min(0).max(1).multipleOf(0.05),
     commitment_months: z.number().int().min(0).max(36),
@@ -106,7 +90,6 @@ export const Envelope = z
     protocol: z.literal(PROTOCOL_VERSION),
     envelope_id: z.string().uuid(),
     deal_id: DealId,
-    mode: Mode,
     round_number: z.number().int().min(1).max(50),
     sender: z.enum(["BUYER", "SELLER"]),
     action: Action,
@@ -161,15 +144,11 @@ export function termsEqual(a: Terms, b: Terms): boolean {
     Math.abs(a.upfront_pct - b.upfront_pct) > 1e-9 ||
     a.commitment_months !== b.commitment_months ||
     a.settlement_rail !== b.settlement_rail ||
-    !clauseEqual(a.price_adjustment, b.price_adjustment) ||
-    a.bundle_addon_items.length !== b.bundle_addon_items.length
+    !clauseEqual(a.price_adjustment, b.price_adjustment)
   ) {
     return false;
   }
-  const key = (x: BundleAddon) => `${x.listing_id}:${x.quantity}:${x.unit_price}`;
-  const as = a.bundle_addon_items.map(key).sort();
-  const bs = b.bundle_addon_items.map(key).sort();
-  return as.every((v, i) => v === bs[i]);
+  return true;
 }
 
 function clauseEqual(a: PriceAdjustment | undefined, b: PriceAdjustment | undefined): boolean {
@@ -177,6 +156,6 @@ function clauseEqual(a: PriceAdjustment | undefined, b: PriceAdjustment | undefi
   return a.index_id === b.index_id && Math.abs(a.pass_through_pct - b.pass_through_pct) < 1e-9 && Math.abs(a.band_pct - b.band_pct) < 1e-9;
 }
 
-export function grossCents(t: Terms): number {
-  return t.unit_price * t.quantity + t.bundle_addon_items.reduce((s, x) => s + x.unit_price * x.quantity, 0);
+export function grossCents(t: Pick<Terms, "unit_price" | "quantity">): number {
+  return t.unit_price * t.quantity;
 }
