@@ -4,6 +4,7 @@ import { MapTrifold } from "@phosphor-icons/react";
 import { Sidebar } from "@/components/shell/sidebar";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
+import { AgentDock } from "@/features/agent/agent-dock";
 
 export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()({
   component: RootLayout,
@@ -14,8 +15,11 @@ function RootLayout() {
   return (
     <div className="flex min-h-screen">
       <Sidebar />
-      <main className="min-w-0 flex-1 overflow-y-auto pt-14 md:pt-0">
-        <Outlet />
+      <main className="flex min-w-0 flex-1 flex-col pt-14 md:pt-0">
+        <div className="flex-1">
+          <Outlet />
+        </div>
+        <AgentDock />
       </main>
     </div>
   );
@@ -27,10 +31,10 @@ function NotFound() {
       <EmptyState
         icon={MapTrifold}
         title="Page not found"
-        description="This page doesn’t exist. The deal you’re after may have been removed."
+        description="This page doesn’t exist."
         action={
           <Button variant="outline" nativeButton={false} render={<Link to="/" />}>
-            Back to Live
+            Back to the season
           </Button>
         }
       />

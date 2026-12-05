@@ -55,3 +55,6 @@ export function useSetting(key: SettingKey): string {
 
 /** Local fallback when the desk is down and no override is set. Matches .dev.vars.example. */
 export const LOCAL_VAULT_URL = "http://127.0.0.1:8788";
+
+/** Deployed on Workers, the simulation runs in the same Worker under /api/vault. */
+export const HOSTED_VAULT_URL = typeof window !== "undefined" && !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(window.location.hostname) ? `${window.location.origin}/api/vault` : null;

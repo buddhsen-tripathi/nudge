@@ -201,3 +201,21 @@
     transition-duration: 0.001ms !important;
   }
 }
+
+/* dither-kit scope (figures and primary buttons only): the kit reads --accent as its active colour. */
+.dk {
+  --accent: var(--primary);
+  --accent-foreground: var(--primary-foreground);
+  --ring: var(--primary);
+}
+
+/* Live connector in the simulation flow: dashes travelling along the edge. */
+.flow-dash {
+  stroke-dasharray: 6 6;
+  animation: flow-dash 0.8s linear infinite;
+}
+@keyframes flow-dash {
+  to {
+    stroke-dashoffset: -12;
+  }
+}

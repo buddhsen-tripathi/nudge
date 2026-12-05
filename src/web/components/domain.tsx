@@ -1,18 +1,14 @@
-import type { DealStatus, EscrowState } from "@shared/desk-api";
+import type { DealStatus } from "@shared/desk-api";
 import type { Tier } from "@shared/catalog";
 import type { Action, RationaleCode } from "@shared/envelope";
 import { Badge } from "@/components/ui/badge";
 import { StatusPill } from "@/components/ui/status-pill";
 import { Tip } from "@/components/ui/tooltip";
-import { ESCROW_LABEL, RATIONALE_META, STATUS_LABEL, TIER_LABEL } from "@/lib/domain";
+import { RATIONALE_META, STATUS_LABEL, TIER_LABEL } from "@/lib/domain";
 import { cn } from "@/lib/utils";
 
 export function DealStatusPill({ status, className }: { status: DealStatus; className?: string }) {
   return <StatusPill status={status} label={STATUS_LABEL[status]} className={className} />;
-}
-
-export function EscrowPill({ state, className }: { state: EscrowState; className?: string }) {
-  return <StatusPill status={state} label={ESCROW_LABEL[state]} className={className} />;
 }
 
 export function TierPill({ tier, escalated, className }: { tier: Tier; escalated?: boolean; className?: string }) {

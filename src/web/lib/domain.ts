@@ -2,9 +2,9 @@
  * Presentation metadata for protocol enums. Records are keyed by the shared types so a new code in the contract
  * fails the typecheck here until it gets a label. Colour is not decided here: status colour comes from StatusPill.
  */
-import type { DealStatus, EscrowState } from "@shared/desk-api";
+import type { DealStatus } from "@shared/desk-api";
 import type { Tier } from "@shared/catalog";
-import type { Action, Mode, RationaleCode, SettlementRail } from "@shared/envelope";
+import type { Action, RationaleCode, SettlementRail } from "@shared/envelope";
 
 export const ACTION_META: Record<Action, { desc: string }> = {
   OFFER: { desc: "Propose a full term sheet." },
@@ -15,13 +15,12 @@ export const ACTION_META: Record<Action, { desc: string }> = {
 };
 
 export const RATIONALE_META: Record<RationaleCode, { label: string; desc: string; side: "SELLER" | "BUYER" }> = {
-  BUNDLE_NUDGE: { side: "SELLER", label: "Bundle nudge", desc: "Adds complementary items at a combined discount instead of cutting the anchor price." },
   EARLY_PAY_INCENTIVE: { side: "SELLER", label: "Early-pay incentive", desc: "Discount in exchange for faster cash (Runway mode, capped at D_max)." },
   VOLUME_COMMITMENT: { side: "SELLER", label: "Volume / commitment", desc: "Better unit price for a rate-card break or a multi-month commitment." },
   TERMS_ADJUSTMENT: { side: "SELLER", label: "Terms adjustment", desc: "Same price, different payment terms or settlement rail." },
   PRICE_CONCESSION: { side: "SELLER", label: "Price concession", desc: "A straight price move, used only when no nudge clears the bar." },
   MARGIN_FLOOR_BOUND: { side: "SELLER", label: "Floor bound", desc: "The seller is at its limit. No value of the limit is disclosed." },
-  ESCROW_REQUIRED: { side: "SELLER", label: "Escrow required", desc: "Counterparty tier requires an upfront lock or full pre-funding." },
+  PREPAYMENT_REQUIRED: { side: "SELLER", label: "Prepayment required", desc: "The buyer's underwriting tier requires part or all of the order paid up front." },
   TERMS_ACCEPTABLE: { side: "SELLER", label: "Terms acceptable", desc: "The buyer's terms clear the mandate; seller accepts." },
   MANDATE_VIOLATION: { side: "SELLER", label: "Mandate violation", desc: "The request breaks a guardrail or the protocol. The deal terminates; the code is the whole reply." },
   NEGOTIATION_EXHAUSTED: { side: "SELLER", label: "Exhausted", desc: "Round budget used up without convergence." },
@@ -49,23 +48,7 @@ export const STATUS_LABEL: Record<DealStatus, string> = {
   TERMINATED: "Terminated",
 };
 
-export const ESCROW_LABEL: Record<EscrowState, string> = {
-  PROPOSED: "Proposed",
-  POLICY_VERIFIED: "Policy verified",
-  FUNDS_LOCKED: "Funds locked",
-  DELIVERY_CONFIRMED: "Delivery confirmed",
-  MILESTONE_ATTESTED: "Milestone attested",
-  SETTLED: "Settled",
-  CANCELLED: "Cancelled",
-};
-
-export const ESCROW_PATH: Record<Mode, EscrowState[]> = {
-  D2C: ["PROPOSED", "POLICY_VERIFIED", "FUNDS_LOCKED", "DELIVERY_CONFIRMED", "SETTLED"],
-  B2B: ["PROPOSED", "POLICY_VERIFIED", "FUNDS_LOCKED", "MILESTONE_ATTESTED", "SETTLED"],
-};
-
 export const RAIL_LABEL: Record<SettlementRail, string> = {
-  INSTANT_WALLET: "Instant wallet",
   INSTANT_BANK: "Instant bank",
   SCHEDULED_INVOICE: "Scheduled invoice",
 };
@@ -85,7 +68,7 @@ export function routeMeta(route: string | undefined) {
 export function auditToneClass(type: string): string {
   const t = type.toUpperCase();
   if (t.includes("VIOLATION") || t.includes("REJECT") || t.includes("TERMINAT") || t.includes("BLOCK") || t.includes("MALFORMED")) return "text-red-600 dark:text-red-400";
-  if (t.includes("AGREE") || t.includes("SIGN") || t.includes("SETTLE") || t.includes("RELEASE")) return "text-emerald-600 dark:text-emerald-400";
-  if (t.includes("ESCROW") || t.includes("FUND") || t.includes("LOCK")) return "text-sky-600 dark:text-sky-400";
+  if (t.includes("AGREE") || t.includes("SIGN")) return "text-emerald-600 dark:text-emerald-400";
+  if (t.includes("EXPIRED")) return "text-amber-600 dark:text-amber-400";
   return "text-muted-foreground";
 }

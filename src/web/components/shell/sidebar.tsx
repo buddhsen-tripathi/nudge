@@ -2,6 +2,8 @@ import { Link, useRouterState } from "@tanstack/react-router";
 import { List, SidebarSimple, X } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
+import { openDetail } from "@/lib/detail";
+import { useWorld } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { NudgeMark } from "./brand-mark";
 import { NAV_ITEMS } from "./nav";
@@ -17,7 +19,7 @@ function Brand({ collapsed }: { collapsed?: boolean }) {
       {!collapsed && (
         <div className="min-w-0 leading-tight">
           <p className="truncate font-serif text-sm font-medium text-sidebar-foreground">Nudge</p>
-          <p className="truncate text-[11px] text-sidebar-foreground/60">Seller deal desk</p>
+          <p className="truncate text-[11px] text-sidebar-foreground/60">Supply-chain tenders</p>
         </div>
       )}
     </Link>
@@ -52,6 +54,31 @@ function NavLinks({ collapsed, onNavigate }: { collapsed?: boolean; onNavigate?:
   );
 }
 
+/** Every party in the world; each opens as a side panel over the simulation. */
+function PartyLinks({ onNavigate }: { onNavigate?: () => void }) {
+  const world = useWorld();
+  const parties = world.data?.world.parties ?? [];
+  if (!parties.length) return null;
+  return (
+    <div className="mt-4 px-2">
+      <p className="px-3 pb-1 text-[10px] font-medium uppercase tracking-wider text-sidebar-foreground/50">Parties</p>
+      {parties.map((p) => (
+        <button
+          key={p.id}
+          type="button"
+          onClick={() => {
+            openDetail({ kind: "party", id: p.id });
+            onNavigate?.();
+          }}
+          className="block w-full truncate rounded-sm px-3 py-1.5 text-left text-xs text-sidebar-foreground/70 hover:bg-sidebar-accent/60 hover:text-sidebar-foreground"
+        >
+          {p.name}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function SidebarBody({ collapsed, onToggleCollapse, onNavigate }: { collapsed?: boolean; onToggleCollapse?: () => void; onNavigate?: () => void }) {
   return (
     <div className="flex h-full flex-col">
@@ -60,6 +87,7 @@ function SidebarBody({ collapsed, onToggleCollapse, onNavigate }: { collapsed?: 
       </div>
       <div className="no-scrollbar flex-1 overflow-y-auto pt-2">
         <NavLinks collapsed={collapsed} onNavigate={onNavigate} />
+        {!collapsed && <PartyLinks onNavigate={onNavigate} />}
       </div>
       <div className="space-y-1 border-t border-sidebar-border p-2">
         <SettingsPopover collapsed={collapsed} />
