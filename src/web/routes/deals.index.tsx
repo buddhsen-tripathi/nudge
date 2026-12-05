@@ -17,6 +17,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { STATUS_LABEL } from "@/lib/domain";
 import { int, pct, relTime, usd } from "@/lib/format";
 import { useOverview } from "@/lib/queries";
+import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/deals/")({
   component: DealsPage,
@@ -71,7 +72,20 @@ function DealsPage() {
       ),
     },
     { key: "mode", header: "Mode", render: (d) => <span className="font-mono text-xs">{d.mode}</span> },
-    { key: "status", header: "Status", render: (d) => <DealStatusPill status={d.status} /> },
+    {
+      key: "status",
+      header: "Status",
+      render: (d) => (
+        <div>
+          <DealStatusPill status={d.status} />
+          {d.status === "NEGOTIATING" && (d.quote_expired || d.quote_valid_until) && (
+            <p className={cn("mt-1 text-[11px]", d.quote_expired ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground")}>
+              {d.quote_expired ? "quote expired" : `quote valid ${new Date(d.quote_valid_until!).toLocaleDateString("en-US", { month: "short", day: "numeric" })}`}
+            </p>
+          )}
+        </div>
+      ),
+    },
     { key: "rounds", header: "Rounds", className: "text-right", render: (d) => <span className="font-mono text-xs tabular-nums">{d.rounds}</span> },
     {
       key: "price",
@@ -185,9 +199,31 @@ function BuyersCard({ buyers }: { buyers: BuyerSummary[] }) {
       render: (b) => (
         <div>
           <div className="text-sm text-foreground">{b.name}</div>
-          <div className="font-mono text-xs text-muted-foreground">{b._id}</div>
+          <div className="font-mono text-xs text-muted-foreground">
+            {b._id}
+            {b.group_name && <span className="ml-1.5 font-sans">· {b.group_name}</span>}
+          </div>
         </div>
       ),
+    },
+    {
+      key: "rel",
+      header: "With you",
+      render: (b) => {
+        const r = b.relationship;
+        if (!r || r.tenure_months < 1) return <span className="text-xs text-muted-foreground">new</span>;
+        const q = r.qoq_units_change;
+        return (
+          <div className="font-mono text-xs tabular-nums">
+            <span>{Math.floor(r.tenure_months)} mo</span>
+            {q !== null && (
+              <span className={cn("ml-2", q >= 0 ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400")}>
+                {q >= 0 ? "▲" : "▼"} {pct(Math.abs(q))} QoQ
+              </span>
+            )}
+          </div>
+        );
+      },
     },
     { key: "kind", header: "Kind", render: (b) => <span className="font-mono text-xs text-muted-foreground">{b.kind}</span> },
     { key: "tier", header: "Tier", render: (b) => <TierPill tier={b.underwriting.tier} /> },
@@ -206,7 +242,9 @@ function BuyersCard({ buyers }: { buyers: BuyerSummary[] }) {
     <Card>
       <CardHeader>
         <CardTitle className="text-base">Buyers</CardTitle>
-        <CardDescription>The buyer registry, underwritten from the MongoDB reputation graph before round 1. The vault may escalate a tier, never relax it.</CardDescription>
+        <CardDescription>
+          The buyer registry, underwritten from the MongoDB reputation graph before round 1. Tenure and quarter-over-quarter volume are group-wide. The vault may escalate a tier, never relax it.
+        </CardDescription>
       </CardHeader>
       <CardContent>
         {buyers.length > 0 ? (

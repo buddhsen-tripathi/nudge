@@ -25,9 +25,10 @@ export function EnvelopePacket({ env, side, titleOf, tone }: { env: Envelope; si
       </div>
       <div className="px-3.5 py-3">
         {env.terms ? <TermsBody terms={env.terms} titleOf={titleOf} align={buyer ? "left" : "right"} /> : <p className="text-xs text-muted-foreground italic">No terms carried</p>}
-        {env.rationale_code && (
-          <div className={cn("mt-3 flex", buyer ? "justify-start" : "justify-end")}>
-            <CodeChip code={env.rationale_code} />
+        {(env.rationale_code || env.valid_until) && (
+          <div className={cn("mt-3 flex items-center gap-2", buyer ? "justify-start" : "flex-row-reverse justify-start")}>
+            {env.rationale_code && <CodeChip code={env.rationale_code} />}
+            {env.valid_until && <span className="text-[11px] text-muted-foreground">valid until {shortDate(env.valid_until)}</span>}
           </div>
         )}
       </div>
@@ -67,10 +68,18 @@ export function TermsBody({ terms, titleOf, align = "left", compact }: { terms: 
         <Term k="Upfront" v={pct(terms.upfront_pct)} />
         <Term k="Commit" v={terms.commitment_months ? `${terms.commitment_months}mo` : "—"} />
         <Term k="Rail" v={RAIL_LABEL[terms.settlement_rail]} />
+        {terms.price_adjustment && (
+          <Term
+            k="Index"
+            v={`${terms.price_adjustment.index_id.replace(/^idx_/, "")} ${pct(terms.price_adjustment.pass_through_pct)} ±${pct(terms.price_adjustment.band_pct, 1)}`}
+          />
+        )}
       </dl>
     </div>
   );
 }
+
+const shortDate = (iso: string) => new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric" });
 
 function Term({ k, v }: { k: string; v: string }) {
   return (

@@ -146,6 +146,8 @@ export function DecisionPanel({ d, mode, titleOf }: { d: DecisionAudit; mode: Mo
         </div>
       </div>
 
+      <B2BContext d={d} />
+
       <div className="mt-4 grid gap-3 border-t border-border pt-4 md:grid-cols-[minmax(0,1fr)_220px]">
         <Strategist s={d.strategist} />
         <GateLatency value={d.gate_latency_ms} />
@@ -167,12 +169,57 @@ export function DecisionPanel({ d, mode, titleOf }: { d: DecisionAudit; mode: Mo
   );
 }
 
+/** Tenure, market and network context the vault priced this round on. Percentages only. */
+function B2BContext({ d }: { d: DecisionAudit }) {
+  const cells: Array<{ k: string; v: string; tip: string; tone?: "warn" | "good" }> = [];
+  const r = d.relationship;
+  if (r) {
+    cells.push({ k: "Relationship", v: r.tenure_months >= 1 ? `${Math.floor(r.tenure_months)} mo` : "new", tip: "Verified trading history with this buyer's group." });
+    if (r.qoq_units_change !== null)
+      cells.push({ k: "QoQ units", v: signed(r.qoq_units_change, 0), tip: "Units this quarter vs the previous full quarter, group-wide.", tone: r.qoq_units_change >= 0 ? "good" : "warn" });
+    if (r.loyalty_discount_pct > 0) cells.push({ k: "Loyalty", v: pct(r.loyalty_discount_pct, 1), tip: "Relationship pricing the vault may grant.", tone: "good" });
+  }
+  const m = d.market;
+  if (m) {
+    cells.push({ k: "Inputs vs plan", v: signed(m.cost_drift_pct, 1), tip: `Partner and index input costs vs planning cost, priced as of ${new Date(m.priced_as_of).toLocaleDateString()}.`, tone: m.cost_drift_pct > 0 ? "warn" : "good" });
+    if (m.tenure_risk_pct > 0) cells.push({ k: "Tenure premium", v: pct(m.tenure_risk_pct, 1), tip: "Cost uplift for holding a fixed price over the committed months.", tone: "warn" });
+    if (m.index_clause) cells.push({ k: "Index clause", v: m.index_clause, tip: "Price follows this index beyond the dead band, so no tenure premium." });
+    if (m.quote_expired) cells.push({ k: "Quote", v: "expired · repriced", tip: "The buyer accepted after the quote lapsed; priced at today's market.", tone: "warn" });
+  }
+  const n = d.network;
+  if (n) {
+    if (n.capacity_utilization !== null) cells.push({ k: "Capacity", v: pct(n.capacity_utilization), tip: "This quarter's booked units including this deal.", tone: n.capacity_utilization > 1 ? "warn" : undefined });
+    if (n.scarcity_pct > 0) cells.push({ k: "Scarcity", v: pct(n.scarcity_pct, 1), tip: "Premium on cost as the quarter fills up.", tone: "warn" });
+    cells.push({ k: "Group credit", v: n.credit_ok ? "within limit" : "at limit", tip: "Open invoices across the buyer's corporate group.", tone: n.credit_ok ? undefined : "warn" });
+  }
+  if (d.memory) cells.push({ k: "Memory", v: d.memory.recalled ? "recalled" : "none", tip: "Whether past negotiations with this group were recalled (Cognee). The brief stays in the vault." });
+  if (cells.length === 0) return null;
+  return (
+    <div className="mt-4 border-t border-border pt-4">
+      <p className="mb-2 text-[10px] font-medium tracking-wider text-muted-foreground uppercase">Tenure · market · network</p>
+      <div className="flex flex-wrap gap-x-5 gap-y-1.5">
+        {cells.map((c) => (
+          <Tip key={c.k} content={c.tip}>
+            <span className="text-xs">
+              <span className="text-muted-foreground">{c.k} </span>
+              <span className={cn("font-mono tabular-nums", c.tone === "warn" ? "text-amber-600 dark:text-amber-400" : c.tone === "good" ? "text-emerald-600 dark:text-emerald-400" : "text-foreground")}>{c.v}</span>
+            </span>
+          </Tip>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+const signed = (x: number, digits: number) => `${x > 0 ? "+" : ""}${pct(x, digits)}`;
+
 function NudgeSummary({ terms, titleOf }: { terms: DecisionAudit["candidates"][number]["terms"]; titleOf: TitleLookup }) {
   const bits: string[] = [];
   for (const a of terms.bundle_addon_items) bits.push(`+${titleOf(a.listing_id).split(" ").slice(0, 2).join(" ")}`);
   bits.push(terms.net_days ? `net ${terms.net_days}` : "net 0");
   if (terms.upfront_pct > 0 && terms.upfront_pct < 1) bits.push(`${pct(terms.upfront_pct)} up`);
   if (terms.commitment_months) bits.push(`${terms.commitment_months}mo`);
+  if (terms.price_adjustment) bits.push(`idx ${pct(terms.price_adjustment.pass_through_pct)}`);
   return <span className="line-clamp-2">{bits.join(" · ")}</span>;
 }
 
