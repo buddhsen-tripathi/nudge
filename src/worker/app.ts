@@ -1,0 +1,139 @@
+/**
+ * Desk HTTP API (Hono on Cloudflare Workers). See src/shared/desk-api.ts for
+ * the endpoint list and response types.
+ */
+import { Hono } from "hono";
+import type { Context } from "hono";
+import { DEMO_SCENARIOS } from "../shared/desk-api.ts";
+import type { DemoScenario } from "../shared/desk-api.ts";
+import type { DeskEnv } from "./db.ts";
+import { withDb } from "./db.ts";
+import { runScenario } from "./demo.ts";
+import type { VaultPort } from "./desk.ts";
+import { Desk, DeskError } from "./desk.ts";
+import { vaultInfo, vaultRound } from "./vault-client.ts";
+
+type AppEnv = { Bindings: DeskEnv };
+
+/** Lets tests swap the HTTP vault for an in-process one. */
+export type VaultFactory = (env: DeskEnv) => VaultPort;
+export const httpVault: VaultFactory = (env) => ({
+  url: env.VAULT_URL,
+  info: () => vaultInfo(env),
+  round: (req) => vaultRound(env, req),
+});
+
+function constantTimeEqual(a: string | undefined, b: string) {
+  if (!a || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+export function createApp(vaultFactory: VaultFactory = httpVault) {
+  const app = new Hono<AppEnv>();
+
+  const withDesk = <T>(c: Context<AppEnv>, fn: (desk: Desk) => Promise<T>) =>
+    withDb(
+      c.env,
+      async (cols) => {
+        const desk = new Desk(cols, vaultFactory(c.env), c.env.SELLER_ID ?? "seller_northwind");
+        await desk.ensureSeeded();
+        return fn(desk);
+      },
+      safeExecutionCtx(c),
+    );
+
+  app.onError((error, c) => {
+    if (error instanceof DeskError) return c.json({ error: error.code, message: error.message }, error.status as 400);
+    console.error(JSON.stringify({ level: "error", path: c.req.path, message: error instanceof Error ? error.message : String(error) }));
+    const vaultDown = error instanceof Error && error.name === "VaultUnavailable";
+    return c.json({ error: vaultDown ? "VAULT_UNAVAILABLE" : "INTERNAL", message: error instanceof Error ? error.message : "internal error" }, vaultDown ? 503 : 500);
+  });
+
+  app.get("/api/health", (c) => c.json({ ok: true, service: "nudge-desk" }));
+
+  // ---------------------------------------------------------------------------
+  // Public buyer-agent protocol
+  // ---------------------------------------------------------------------------
+  const v1 = new Hono<AppEnv>();
+  const buyerKey = (c: Context<AppEnv>) => c.req.header("authorization")?.replace(/^Bearer\s+/i, "") ?? null;
+
+  v1.get("/listings", (c) => withDesk(c, async (desk) => c.json(await desk.listings())));
+
+  v1.post("/deals", (c) =>
+    withDesk(c, async (desk) => {
+      const b = await desk.authenticateBuyer(buyerKey(c));
+      const body = (await c.req.json().catch(() => null)) as { listing_id?: unknown } | null;
+      return c.json(await desk.openDeal(b, body?.listing_id), 201);
+    }),
+  );
+
+  v1.post("/deals/:id/envelopes", (c) =>
+    withDesk(c, async (desk) => {
+      const b = await desk.authenticateBuyer(buyerKey(c));
+      const raw = await c.req.text();
+      const reply = await desk.submitEnvelope(b, c.req.param("id"), raw);
+      return c.json(reply, reply.status === "TERMINATED" ? 422 : 200);
+    }),
+  );
+
+  v1.get("/deals/:id", (c) =>
+    withDesk(c, async (desk) => {
+      const b = await desk.authenticateBuyer(buyerKey(c));
+      return c.json(await desk.buyerDealView(b, c.req.param("id")));
+    }),
+  );
+
+  for (const kind of ["fund", "confirm", "pay-balance"] as const) {
+    v1.post(`/deals/:id/escrow/${kind}`, (c) =>
+      withDesk(c, async (desk) => {
+        const b = await desk.authenticateBuyer(buyerKey(c));
+        const body = (await c.req.json().catch(() => ({}))) as { amount?: unknown };
+        return c.json(await desk.buyerEscrowAction(b, c.req.param("id"), kind, body.amount));
+      }),
+    );
+  }
+  app.route("/api/v1", v1);
+
+  // ---------------------------------------------------------------------------
+  // Seller owner console
+  // ---------------------------------------------------------------------------
+  const owner = new Hono<AppEnv>();
+  owner.use("*", async (c, next) => {
+    if (!constantTimeEqual(c.req.header("x-owner-key"), c.env.OWNER_KEY)) return c.json({ error: "UNAUTHENTICATED", message: "owner key required" }, 401);
+    return next();
+  });
+
+  owner.get("/overview", (c) => withDesk(c, async (desk) => c.json(await desk.overview())));
+  owner.get("/deals/:id", (c) => withDesk(c, async (desk) => c.json(await desk.dealDetail(c.req.param("id")))));
+  owner.post("/deals/:id/escrow/advance", (c) => withDesk(c, async (desk) => c.json(await desk.advanceEscrow(c.req.param("id")))));
+  // Same job as the hourly cron, on demand.
+  owner.post("/quotes/expire", (c) => withDesk(c, async (desk) => c.json(await desk.expireQuotes())));
+
+  owner.post("/demo/reset", (c) =>
+    withDesk(c, async (desk) => {
+      await desk.resetDemo();
+      return c.json({ ok: true });
+    }),
+  );
+  owner.post("/demo/:scenario", (c) =>
+    withDesk(c, async (desk) => {
+      const scenario = c.req.param("scenario") as DemoScenario;
+      if (!DEMO_SCENARIOS.includes(scenario)) return c.json({ error: "NOT_FOUND", message: "unknown scenario" }, 404);
+      return c.json(await runScenario(desk, scenario));
+    }),
+  );
+  app.route("/api/owner", owner);
+
+  app.all("/api/*", (c) => c.json({ error: "NOT_FOUND", message: "no such endpoint" }, 404));
+  return app;
+}
+
+function safeExecutionCtx(c: Context<AppEnv>) {
+  try {
+    return c.executionCtx;
+  } catch {
+    return undefined;
+  }
+}
