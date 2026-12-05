@@ -1,6 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   // One Worker serves everything:
+  //   /api/vault/*  the supply-chain simulation (replay, live agent runs, Cognee memory, analyst agent)
   //   /api/v1/*     public Intent Envelope protocol for buyer agents
   //   /api/owner/*  seller owner console API (deals, audit, escrow, demo runner)
   //   everything else → the React app (static assets, SPA fallback)
@@ -23,11 +24,15 @@
     "run_worker_first": ["/api/*"]
   },
 
+  // Stored live simulation runs and the one-run-at-a-time lock (src/worker/world.ts).
+  "kv_namespaces": [{ "binding": "WORLD", "id": "e5a7893f76344eb9a3ab589e8dcc79c2" }],
+
   // Hourly: flag B2B quotes whose validity lapsed (src/worker/index.ts `scheduled`).
   "triggers": { "crons": ["17 * * * *"] },
 
   // Non-secret configuration. Override locally in .dev.vars.
-  // Secrets (wrangler secret put …): MONGODB_URI, OWNER_KEY, VAULT_DESK_TOKEN
+  // Secrets (wrangler secret put …): MONGODB_URI, OWNER_KEY, VAULT_DESK_TOKEN (desk);
+  //   VAULT_OWNER_TOKEN, OPENROUTER_API_KEY, NUDGE_MODEL, COGNEE_URL, COGNEE_TENANT_ID, COGNEE_API_KEY (simulation)
   "vars": {
     "ENVIRONMENT": "production",
     "MONGODB_DB": "nudge",

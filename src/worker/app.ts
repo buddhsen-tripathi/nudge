@@ -4,14 +4,14 @@
  */
 import { Hono } from "hono";
 import type { Context } from "hono";
-import { DEMO_SCENARIOS } from "../shared/desk-api.ts";
-import type { DemoScenario } from "../shared/desk-api.ts";
+import type { z } from "zod";
+import { PersonaInput, PersonaPatch } from "../shared/desk-api.ts";
 import type { DeskEnv } from "./db.ts";
 import { withDb } from "./db.ts";
-import { runScenario } from "./demo.ts";
 import type { VaultPort } from "./desk.ts";
 import { Desk, DeskError } from "./desk.ts";
 import { vaultInfo, vaultRound } from "./vault-client.ts";
+import { worldApp } from "./world.ts";
 
 type AppEnv = { Bindings: DeskEnv };
 
@@ -23,8 +23,9 @@ export const httpVault: VaultFactory = (env) => ({
   round: (req) => vaultRound(env, req),
 });
 
-function constantTimeEqual(a: string | undefined, b: string) {
-  if (!a || a.length !== b.length) return false;
+/** Unset secrets never match (a missing key is a 401, not a crash). */
+function constantTimeEqual(a: string | undefined, b: string | undefined) {
+  if (!a || !b || a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
@@ -33,8 +34,10 @@ function constantTimeEqual(a: string | undefined, b: string) {
 export function createApp(vaultFactory: VaultFactory = httpVault) {
   const app = new Hono<AppEnv>();
 
-  const withDesk = <T>(c: Context<AppEnv>, fn: (desk: Desk) => Promise<T>) =>
-    withDb(
+  // Without a database (the hosted simulation-only deploy) the desk routes answer 503 instead of touching Mongo.
+  const withDesk = <T>(c: Context<AppEnv>, fn: (desk: Desk) => Promise<T>) => {
+    if (!c.env.MONGODB_URI) throw new DeskError(503, "DESK_OFFLINE", "the desk database is not configured on this deployment");
+    return withDb(
       c.env,
       async (cols) => {
         const desk = new Desk(cols, vaultFactory(c.env), c.env.SELLER_ID ?? "seller_northwind");
@@ -43,6 +46,7 @@ export function createApp(vaultFactory: VaultFactory = httpVault) {
       },
       safeExecutionCtx(c),
     );
+  };
 
   app.onError((error, c) => {
     if (error instanceof DeskError) return c.json({ error: error.code, message: error.message }, error.status as 400);
@@ -52,6 +56,9 @@ export function createApp(vaultFactory: VaultFactory = httpVault) {
   });
 
   app.get("/api/health", (c) => c.json({ ok: true, service: "nudge-desk" }));
+
+  // The supply-chain simulation (same API as the Node vault's /owner/world/*), behind its own owner token.
+  app.route("/api/vault", worldApp() as unknown as Hono<AppEnv>);
 
   // ---------------------------------------------------------------------------
   // Public buyer-agent protocol
@@ -85,15 +92,6 @@ export function createApp(vaultFactory: VaultFactory = httpVault) {
     }),
   );
 
-  for (const kind of ["fund", "confirm", "pay-balance"] as const) {
-    v1.post(`/deals/:id/escrow/${kind}`, (c) =>
-      withDesk(c, async (desk) => {
-        const b = await desk.authenticateBuyer(buyerKey(c));
-        const body = (await c.req.json().catch(() => ({}))) as { amount?: unknown };
-        return c.json(await desk.buyerEscrowAction(b, c.req.param("id"), kind, body.amount));
-      }),
-    );
-  }
   app.route("/api/v1", v1);
 
   // ---------------------------------------------------------------------------
@@ -105,25 +103,30 @@ export function createApp(vaultFactory: VaultFactory = httpVault) {
     return next();
   });
 
-  owner.get("/overview", (c) => withDesk(c, async (desk) => c.json(await desk.overview())));
-  owner.get("/deals/:id", (c) => withDesk(c, async (desk) => c.json(await desk.dealDetail(c.req.param("id")))));
-  owner.post("/deals/:id/escrow/advance", (c) => withDesk(c, async (desk) => c.json(await desk.advanceEscrow(c.req.param("id")))));
-  // Same job as the hourly cron, on demand.
-  owner.post("/quotes/expire", (c) => withDesk(c, async (desk) => c.json(await desk.expireQuotes())));
+  const body = async <T>(c: Context<AppEnv>, schema: z.ZodType<T>) => {
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      const i = parsed.error.issues[0];
+      throw new DeskError(400, "BAD_REQUEST", i ? `${i.path.map(String).join(".") || "(body)"}: ${i.message}` : "invalid body");
+    }
+    return parsed.data;
+  };
 
-  owner.post("/demo/reset", (c) =>
+  owner.get("/status", (c) => withDesk(c, async (desk) => c.json(await desk.status())));
+  owner.get("/listings", (c) => withDesk(c, async (desk) => c.json(await desk.listings())));
+  owner.get("/buyers", (c) => withDesk(c, async (desk) => c.json(await desk.personas())));
+  owner.post("/buyers", (c) => withDesk(c, async (desk) => c.json(await desk.createPersona(await body(c, PersonaInput)), 201)));
+  owner.patch("/buyers/:id", (c) => withDesk(c, async (desk) => c.json(await desk.updatePersona(c.req.param("id"), await body(c, PersonaPatch)))));
+  owner.delete("/buyers/:id", (c) =>
     withDesk(c, async (desk) => {
-      await desk.resetDemo();
+      await desk.deletePersona(c.req.param("id"));
       return c.json({ ok: true });
     }),
   );
-  owner.post("/demo/:scenario", (c) =>
-    withDesk(c, async (desk) => {
-      const scenario = c.req.param("scenario") as DemoScenario;
-      if (!DEMO_SCENARIOS.includes(scenario)) return c.json({ error: "NOT_FOUND", message: "unknown scenario" }, 404);
-      return c.json(await runScenario(desk, scenario));
-    }),
-  );
+  owner.get("/network", (c) => withDesk(c, async (desk) => c.json(await desk.network())));
+  owner.get("/deals", (c) => withDesk(c, async (desk) => c.json(await desk.deals())));
+  owner.get("/deals/:id", (c) => withDesk(c, async (desk) => c.json(await desk.dealDetail(c.req.param("id")))));
+  owner.get("/audit", (c) => withDesk(c, async (desk) => c.json(await desk.audit())));
   app.route("/api/owner", owner);
 
   app.all("/api/*", (c) => c.json({ error: "NOT_FOUND", message: "no such endpoint" }, 404));

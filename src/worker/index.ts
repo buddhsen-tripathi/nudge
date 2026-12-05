@@ -19,6 +19,8 @@ export default {
 
   /** Cron (wrangler.jsonc `triggers`): B2B negotiations run for weeks, so lapsed quotes are flagged on a schedule. */
   async scheduled(_controller, env, ctx) {
+    // Deployed for the simulation alone there is no desk database: nothing to expire.
+    if (!env.MONGODB_URI) return;
     ctx.waitUntil(
       withDb(env, async (cols) => {
         const { expired } = await new Desk(cols, httpVault(env), env.SELLER_ID ?? "seller_northwind").expireQuotes();

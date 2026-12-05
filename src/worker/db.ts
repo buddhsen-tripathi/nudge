@@ -1,3 +1,4 @@
+import type { WorldEnv } from "./world.ts";
 /**
  * MongoDB access for the desk Worker.
  *
@@ -7,12 +8,12 @@
 import type { Collection, Db } from "mongodb";
 import { MongoClient } from "mongodb";
 import type { BuyerStats, Listing, Tier, UnderwritingResult } from "../shared/catalog.ts";
-import type { AuditRow, DealStatus, EscrowView, RoundRow, ViolationRow } from "../shared/desk-api.ts";
+import type { AuditRow, DealStatus, RoundRow, ViolationRow } from "../shared/desk-api.ts";
 import type { Terms } from "../shared/envelope.ts";
 import type { SeedBuyer } from "../shared/seed-data.ts";
 import type { ModelCall, SignedAgreement } from "../shared/vault-api.ts";
 
-export interface DeskEnv {
+export interface DeskEnv extends WorldEnv {
   MONGODB_URI: string;
   MONGODB_DB?: string;
   SELLER_ID?: string;
@@ -26,6 +27,8 @@ export interface DeskEnv {
 
 export interface BuyerDoc extends Omit<SeedBuyer, "api_key"> {
   api_key_sha256: string;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface DealDoc {
@@ -35,7 +38,7 @@ export interface DealDoc {
   buyer_id: string;
   buyer_name: string;
   seller_id: string;
-  mode: "D2C" | "B2B";
+  group_id?: string | null;
   status: DealStatus;
   tier: Tier;
   underwriting: UnderwritingResult;
@@ -45,12 +48,10 @@ export interface DealDoc {
   gross: number | null;
   agreement: SignedAgreement | null;
   agreement_verified: boolean;
-  escrow_state: EscrowView["state"] | null;
-  /** Latest seller quote's validity (B2B), and when the cron flagged it expired. */
+  /** Latest seller quote's validity, and when the cron flagged it expired. */
   quote_valid_until?: string | null;
   quote_expired_at?: string | null;
   violation: string | null;
-  scenario: string | null;
   version: number;
   created_at: string;
   updated_at: string;
@@ -67,12 +68,6 @@ export interface AuditDoc extends AuditRow {
 
 export interface ViolationDoc extends ViolationRow {}
 
-export interface EscrowDoc extends EscrowView {
-  _id: string;
-  net_days: number;
-  version: number;
-}
-
 export interface SettingDoc {
   _id: string;
   value: string;
@@ -87,7 +82,6 @@ export interface Collections {
   audit: Collection<AuditDoc>;
   violations: Collection<ViolationDoc>;
   modelCalls: Collection<ModelCall>;
-  escrows: Collection<EscrowDoc>;
   settings: Collection<SettingDoc>;
 }
 
@@ -101,7 +95,6 @@ export function collections(db: Db): Collections {
     audit: db.collection<AuditDoc>("audit_log"),
     violations: db.collection<ViolationDoc>("violations"),
     modelCalls: db.collection<ModelCall>("model_calls"),
-    escrows: db.collection<EscrowDoc>("escrows"),
     settings: db.collection<SettingDoc>("settings"),
   };
 }
@@ -110,7 +103,6 @@ export async function ensureIndexes(c: Collections) {
   await Promise.all([
     c.audit.createIndex({ deal_id: 1, seq: 1 }, { unique: true }),
     c.audit.createIndex({ at: -1, seq: -1 }),
-    c.escrows.createIndex({ state: 1 }),
     c.rounds.createIndex({ deal_id: 1, round_number: 1 }),
     c.deals.createIndex({ updated_at: -1 }),
     c.deals.createIndex({ buyer_id: 1, status: 1 }),
