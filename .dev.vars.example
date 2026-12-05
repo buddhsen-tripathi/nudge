@@ -1,0 +1,36 @@
+# Local development (vite dev / wrangler). Copy to .dev.vars.
+ENVIRONMENT=development
+MONGODB_URI=mongodb://127.0.0.1:27017
+MONGODB_DB=nudge
+SELLER_ID=seller_northwind
+# The desk Worker reaches the seller vault here (pnpm vault).
+VAULT_URL=http://127.0.0.1:8788
+VAULT_DESK_TOKEN=dev-desk-token
+# Owner console key (the dashboard asks for it once).
+OWNER_KEY=dev-owner-key
+
+# --- Seller vault (pnpm vault reads this file too) ---
+VAULT_PORT=8788
+VAULT_DATA_DIR=.vault-data
+VAULT_OWNER_TOKEN=dev-owner-token
+VAULT_ALLOWED_ORIGINS=http://localhost:5173
+# Strategist model: auto (LLM when credentials exist) | llm | deterministic
+NUDGE_STRATEGIST=auto
+NUDGE_MODEL=anthropic/claude-opus-5.5
+# Direct OpenRouter (local development):
+OPENROUTER_API_KEY=
+# Or govern every call through Coder's AI Gateway (OpenAI-compatible endpoint, upstream = OpenRouter):
+CODER_AI_GATEWAY_URL=
+CODER_SESSION_TOKEN=
+
+# MongoDB Atlas provisioning (pnpm db:atlas): programmatic API key pair
+MONGO_ATLAS_PUBLIC_KEY=
+MONGO_ATLAS_API_KEY=
+
+# --- Cognee Cloud: negotiation memory (read by the vault only; never by the desk) ---
+# Tenant URL from the Cognee Cloud dashboard, e.g. https://<tenant>.aws.cognee.ai
+COGNEE_URL=
+# Workspace id (the uuid in the tenant URL; sent as X-Tenant-Id)
+COGNEE_TENANT_ID=
+# Secret key from Cognee Cloud → API Keys → Keys table (sent as X-Api-Key)
+COGNEE_API_KEY=

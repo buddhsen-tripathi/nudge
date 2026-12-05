@@ -1,0 +1,38 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // One Worker serves everything:
+  //   /api/v1/*     public Intent Envelope protocol for buyer agents
+  //   /api/owner/*  seller owner console API (deals, audit, escrow, demo runner)
+  //   everything else → the React app (static assets, SPA fallback)
+  // Seller vaults (private mandates, policy gate, negotiation agent) do NOT run here: each runs in the
+  // seller's own Archil sandbox (src/vault, deploy/archil) and the Worker reaches it over VAULT_URL.
+  "name": "nudge",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-11-28",
+  // The MongoDB driver needs node:net / node:tls (on by default from 2026-08-04; kept explicit).
+  "compatibility_flags": ["nodejs_compat"],
+  "minify": true,
+  "upload_source_maps": true,
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
+  // Run near the MongoDB cluster rather than near the caller: every request touches the database.
+  "placement": { "mode": "smart" },
+
+  "assets": {
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+
+  // Hourly: flag B2B quotes whose validity lapsed (src/worker/index.ts `scheduled`).
+  "triggers": { "crons": ["17 * * * *"] },
+
+  // Non-secret configuration. Override locally in .dev.vars.
+  // Secrets (wrangler secret put …): MONGODB_URI, OWNER_KEY, VAULT_DESK_TOKEN
+  "vars": {
+    "ENVIRONMENT": "production",
+    "MONGODB_DB": "nudge",
+    "SELLER_ID": "seller_northwind",
+    // Public HTTPS hostname of the seller's Archil sandbox (printed by `pnpm deploy:vault`).
+    "VAULT_URL": "https://vault.example.archil.dev"
+  }
+}
