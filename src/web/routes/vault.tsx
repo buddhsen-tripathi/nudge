@@ -1,5 +1,5 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { ArrowCounterClockwise, ArrowUUpLeft, CircleNotch, Eye, EyeSlash, Key, LockSimple, PlugsConnected } from "@phosphor-icons/react";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { ArrowCounterClockwise, ArrowUUpLeft, CircleNotch, Eye, EyeSlash, Flask, Key, LockSimple, PlugsConnected } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
@@ -9,16 +9,17 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { PageHeader } from "@/components/ui/page-header";
 import { SignalGroup, SignalRow } from "@/components/ui/signal";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Slider } from "@/components/ui/slider";
 import { StatusPill } from "@/components/ui/status-pill";
 import { Tip } from "@/components/ui/tooltip";
 import { ApiError, errorMessage, type LiquidityMode, type SellerMandate } from "@/lib/api";
 import { routeMeta } from "@/lib/domain";
 import { fingerprint, pct, relTime, usd } from "@/lib/format";
-import { useMandate, useOverview, usePatchMandate, useResetMandate, useSetLiquidity, useVaultInfo, useVaultUrl } from "@/lib/queries";
+import { useMandate, useMarket, useMemory, useOverview, usePatchMandate, useResetMandate, useSetLiquidity, useVaultInfo, useVaultUrl } from "@/lib/queries";
 import { cn } from "@/lib/utils";
-import { buildPatch, formatKnob, KNOBS, knobValue, type KnobDef, type KnobGroup } from "@/features/vault/knobs";
+import { allKnobs, buildPatch, changedKnobs, knobValue, type KnobGroup } from "@/features/vault/knobs";
+import { Knob } from "@/features/vault/knob";
 import { LiquidityToggle } from "@/features/vault/liquidity-toggle";
+import { MarketCard } from "@/features/vault/market-card";
 
 export const Route = createFileRoute("/vault")({
   component: VaultConsole,
@@ -57,7 +58,8 @@ function VaultConsole() {
               <IdentityCard url={url} mandate={m} info={info.data} />
             </div>
             <MandateEditor url={url} mandate={m} />
-            <ItemsTable mandate={m} />
+            <MarketCard url={url} />
+            <ItemsTable url={url} mandate={m} />
           </>
         )}
       </div>
@@ -88,6 +90,7 @@ function IdentityCard({ url, mandate, info }: { url: string; mandate: SellerMand
     return () => clearTimeout(t);
   }, [armed]);
   const route = routeMeta(info?.model_route);
+  const memory = useMemory(url);
   return (
     <Card>
       <CardHeader>
@@ -105,6 +108,28 @@ function IdentityCard({ url, mandate, info }: { url: string; mandate: SellerMand
           <SignalRow label="Model route" value={<Tip content={route.desc || route.label}><span>{route.label}</span></Tip>} />
           <SignalRow label="Model" value={info?.model_route === "disabled" ? "—" : (info?.model ?? "—")} />
           <SignalRow label="Mandate updated" value={relTime(mandate.updated_at)} />
+        </SignalGroup>
+        <SignalGroup title="Context">
+          <SignalRow
+            label="Market feeds"
+            value={info?.market ? `${info.market.feeds} feeds · ${relTime(info.market.updated_at)}` : "static costs"}
+          />
+          <SignalRow
+            label="Negotiation memory"
+            value={
+              memory.data?.enabled ? (
+                <Tip content={`Cognee dataset ${memory.data.dataset}. Past rounds and outcomes, never floors or partner names.`}>
+                  <span>Cognee · on</span>
+                </Tip>
+              ) : info?.memory && !info.memory.enabled ? (
+                <Tip content={info.memory.reason}>
+                  <span className="text-muted-foreground">off</span>
+                </Tip>
+              ) : (
+                "—"
+              )
+            }
+          />
         </SignalGroup>
         <Button
           variant={armed ? "destructive" : "outline"}
@@ -128,32 +153,30 @@ function IdentityCard({ url, mandate, info }: { url: string; mandate: SellerMand
 const GROUPS: Array<{ id: KnobGroup; title: string; hint: string }> = [
   { id: "core", title: "Deal bar", hint: "Applies to every deal." },
   { id: "d2c", title: "D2C · consumer agents", hint: "Bundles, discounts, reputation." },
-  { id: "b2b", title: "B2B · procurement agents", hint: "Capital, terms, volume." },
+  { id: "b2b", title: "B2B · terms", hint: "Capital, payment terms, volume, quotes." },
+  { id: "risk", title: "B2B · tenure, market & network", hint: "Long contracts, loyalty, group credit, capacity." },
 ];
 
 function MandateEditor({ url, mandate }: { url: string; mandate: SellerMandate }) {
   const patch = usePatchMandate(url);
+  const navigate = useNavigate();
+  const overview = useOverview();
+  const titleOf = (id: string) => overview.data?.listings.find((l) => l._id === id)?.title ?? id;
+  const knobs = allKnobs(mandate, titleOf);
   const [draft, setDraft] = useState<Record<string, number>>({});
-  const changed = useMemo(() => KNOBS.filter((k) => draft[k.id] !== undefined && Math.abs(draft[k.id]! - knobValue(mandate, k)) > 1e-9), [draft, mandate]);
+  const changed = useMemo(() => changedKnobs(mandate, draft), [draft, mandate]);
+  const staged = () => Object.fromEntries(changed.map((k) => [k.id, draft[k.id]!]));
 
   // Drop staged values that the server now agrees with (e.g. after save).
   useEffect(() => {
-    setDraft((d) => {
-      const next: Record<string, number> = {};
-      for (const k of KNOBS) if (d[k.id] !== undefined && Math.abs(d[k.id]! - knobValue(mandate, k)) > 1e-9) next[k.id] = d[k.id]!;
-      return next;
-    });
+    setDraft((d) => Object.fromEntries(changedKnobs(mandate, d).map((k) => [k.id, d[k.id]!])));
   }, [mandate]);
 
-  const save = () => {
-    const values: Record<string, number> = {};
-    for (const k of changed) values[k.id] = draft[k.id]!;
-    patch.mutate(buildPatch(values));
-  };
+  const save = () => patch.mutate(buildPatch(mandate, staged()));
 
   return (
     <div className="relative">
-      <div className="grid gap-6 lg:grid-cols-3">
+      <div className="grid gap-6 lg:grid-cols-2">
         {GROUPS.map((g) => (
           <Card key={g.id}>
             <CardHeader>
@@ -161,7 +184,7 @@ function MandateEditor({ url, mandate }: { url: string; mandate: SellerMandate }
               <CardDescription>{g.hint}</CardDescription>
             </CardHeader>
             <div className="divide-y divide-border border-t border-border">
-              {KNOBS.filter((k) => k.group === g.id).map((k) => (
+              {knobs.filter((k) => k.group === g.id).map((k) => (
                 <Knob key={k.id} k={k} value={draft[k.id] ?? knobValue(mandate, k)} original={knobValue(mandate, k)} onChange={(v) => setDraft((d) => ({ ...d, [k.id]: v }))} />
               ))}
               {g.id === "d2c" && <DecayRules mandate={mandate} />}
@@ -191,6 +214,9 @@ function MandateEditor({ url, mandate }: { url: string; mandate: SellerMandate }
               <Button variant="ghost" size="sm" onClick={() => setDraft({})}>
                 <ArrowUUpLeft /> Discard
               </Button>
+              <Button variant="outline" size="sm" onClick={() => void navigate({ to: "/simulate", search: { knobs: staged() } })}>
+                <Flask /> Simulate first
+              </Button>
               <Button size="sm" onClick={save} disabled={patch.isPending}>
                 {patch.isPending && <CircleNotch className="animate-spin" />}
                 Write to vault
@@ -199,33 +225,6 @@ function MandateEditor({ url, mandate }: { url: string; mandate: SellerMandate }
           </motion.div>
         )}
       </AnimatePresence>
-    </div>
-  );
-}
-
-function Knob({ k, value, original, onChange }: { k: KnobDef; value: number; original: number; onChange: (v: number) => void }) {
-  const dirty = Math.abs(value - original) > 1e-9;
-  return (
-    <div className={cn("px-6 py-4 transition-colors", dirty && "bg-amber-50/60 dark:bg-amber-500/5")}>
-      <div className="flex items-baseline justify-between gap-3">
-        <span className="flex items-center gap-1.5 text-sm font-medium text-foreground">
-          {dirty && <span className="size-1.5 rounded-full bg-amber-500" />}
-          {k.label}
-        </span>
-        <span className="font-mono text-sm tabular-nums">
-          {formatKnob(value, k.fmt)}
-          {dirty && <span className="ml-1.5 text-[11px] text-muted-foreground line-through">{formatKnob(original, k.fmt)}</span>}
-        </span>
-      </div>
-      <p className="mt-1 text-xs leading-snug text-muted-foreground">{k.desc}</p>
-      <Slider
-        className="mt-2.5"
-        min={k.min}
-        max={Math.max(k.max, value)}
-        step={k.step}
-        value={[value]}
-        onValueChange={(v) => onChange(Array.isArray(v) ? (v[0] ?? value) : (v as number))}
-      />
     </div>
   );
 }
@@ -275,8 +274,9 @@ function LeverRow({ label, items }: { label: string; items: string[] }) {
   );
 }
 
-function ItemsTable({ mandate }: { mandate: SellerMandate }) {
+function ItemsTable({ url, mandate }: { url: string; mandate: SellerMandate }) {
   const overview = useOverview();
+  const market = useMarket(url);
   const [revealed, setRevealed] = useState(false);
   const [left, setLeft] = useState(0);
   useEffect(() => {
@@ -291,15 +291,19 @@ function ItemsTable({ mandate }: { mandate: SellerMandate }) {
 
   const rows = Object.entries(mandate.items).map(([id, e]) => {
     const l = overview.data?.listings.find((x) => x._id === id);
-    return { id, e, l };
+    const live = market.data?.economics.find((x) => x.listing_id === id && x.components.length > 0);
+    return { id, e, l, live };
   });
+  const anyLive = rows.some((r) => r.live);
 
   return (
     <Card>
       <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0">
         <div className="space-y-1.5">
           <CardTitle className="text-base">Per-item private economics</CardTitle>
-          <CardDescription>Hard floors on net unit payout and landed cost. These values never leave this card.</CardDescription>
+          <CardDescription>
+            Hard floors on net unit payout and landed cost{anyLive ? ", priced on today’s partner and index feeds where a SKU has a cost model" : ""}. These values never leave this card.
+          </CardDescription>
         </div>
         <Button variant="outline" size="sm" onClick={() => setRevealed((r) => !r)}>
           {revealed ? <EyeSlash /> : <Eye />}
@@ -314,7 +318,7 @@ function ItemsTable({ mandate }: { mandate: SellerMandate }) {
             <table className="w-full min-w-[720px] text-sm">
               <thead>
                 <tr className="border-b border-border bg-muted/30 text-left">
-                  {["Listing", "Mode", "List price (public)", "Floor (private)", "Unit cost (private)", "Floor / list"].map((h) => (
+                  {["Listing", "Mode", "List price (public)", "Unit cost", "Floor", "Floor / list", ...(anyLive ? ["Inputs vs plan"] : [])].map((h) => (
                     <th key={h} className="px-4 py-2.5 text-xs font-medium tracking-wider text-muted-foreground uppercase">
                       {h}
                     </th>
@@ -322,7 +326,7 @@ function ItemsTable({ mandate }: { mandate: SellerMandate }) {
                 </tr>
               </thead>
               <tbody>
-                {rows.map(({ id, e, l }) => (
+                {rows.map(({ id, e, l, live }) => (
                   <tr key={id} className="border-b border-border/60 last:border-b-0">
                     <td className="px-4 py-3">
                       <p className="text-foreground">{l?.title ?? id}</p>
@@ -331,14 +335,30 @@ function ItemsTable({ mandate }: { mandate: SellerMandate }) {
                     <td className="px-4 py-3 font-mono text-xs">{l?.mode ?? "—"}</td>
                     <td className="px-4 py-3 font-mono tabular-nums">{l ? usd(l.list_price) : "—"}</td>
                     <td className="px-4 py-3">
-                      <Secret show={revealed} value={usd(e.floor)} />
+                      <Secret show={revealed} value={usd(live?.unit_cost ?? e.unit_cost)} />
+                      {live && <p className="mt-0.5 text-[11px] text-muted-foreground">plan {revealed ? usd(live.planning_unit_cost) : "•••"}</p>}
                     </td>
                     <td className="px-4 py-3">
-                      <Secret show={revealed} value={usd(e.unit_cost)} />
+                      <Secret show={revealed} value={usd(live?.floor ?? e.floor)} />
+                      {live && <p className="mt-0.5 text-[11px] text-muted-foreground">plan {revealed ? usd(e.floor) : "•••"}</p>}
                     </td>
                     <td className="px-4 py-3">
-                      <Secret show={revealed} value={l ? pct(e.floor / l.list_price, 1) : "—"} />
+                      <Secret show={revealed} value={l ? pct((live?.floor ?? e.floor) / l.list_price, 1) : "—"} />
                     </td>
+                    {anyLive && (
+                      <td className="px-4 py-3">
+                        {live ? (
+                          <Tip content={`Inputs trending ${pct(live.cost_trend, 1)}/yr · volatility ${pct(live.cost_vol, 1)}`}>
+                            <span className={cn("font-mono text-xs tabular-nums", live.cost_drift > 0 ? "text-amber-600 dark:text-amber-400" : "text-emerald-600 dark:text-emerald-400")}>
+                              {live.cost_drift > 0 ? "+" : ""}
+                              {pct(live.cost_drift, 1)}
+                            </span>
+                          </Tip>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">static</span>
+                        )}
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>

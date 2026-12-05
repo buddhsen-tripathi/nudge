@@ -5,9 +5,19 @@
 import type { DealDetail, EscrowView, Overview } from "@shared/desk-api";
 import type { VaultInfo } from "@shared/vault-api";
 import type { LiquidityMode, MandatePatch, SellerMandate } from "../../vault/mandate.ts";
+import type { FeedSummary, MarketView, MemoryView, SimPersona, SimulationResult } from "@shared/owner-api";
 import { getSetting } from "./settings";
 
-export type { LiquidityMode, MandatePatch, SellerMandate };
+export type { FeedSummary, LiquidityMode, MandatePatch, MarketView, MemoryView, SellerMandate, SimPersona, SimulationResult };
+
+/** POST /owner/simulate body (mirrors SimulationRequest in src/vault/simulate.ts; the vault validates it). */
+export interface SimulationInput {
+  persona: SimPersona;
+  history?: "verified" | "none";
+  buyer?: { quantity?: number; commitment_months?: number; accepts_index_clause?: boolean; max_effective_unit?: number };
+  scenario?: { mandate?: MandatePatch; input_shock_pct?: number; capacity_used_pct?: number; group_open_credit?: number };
+  strategist?: "deterministic" | "llm";
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -91,6 +101,12 @@ export const vault = {
   setLiquidity: (base: string, mode: LiquidityMode) =>
     request<SellerMandate>("vault", join(base, "/owner/mandate/liquidity"), vaultInit("POST", { mode })),
   reset: (base: string) => request<SellerMandate>("vault", join(base, "/owner/mandate/reset"), vaultInit("POST")),
+  market: (base: string) => request<MarketView>("vault", join(base, "/owner/market"), vaultInit()),
+  observe: (base: string, obs: { feed_id: string; value: number; at?: string }) =>
+    request<MarketView>("vault", join(base, "/owner/market/observations"), vaultInit("POST", obs)),
+  resetMarket: (base: string) => request<MarketView>("vault", join(base, "/owner/market/reset"), vaultInit("POST")),
+  memory: (base: string) => request<MemoryView>("vault", join(base, "/owner/memory"), vaultInit()),
+  simulate: (base: string, input: SimulationInput) => request<SimulationResult>("vault", join(base, "/owner/simulate"), vaultInit("POST", input)),
 };
 
 export function errorMessage(e: unknown): string {
