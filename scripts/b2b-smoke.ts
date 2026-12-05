@@ -8,7 +8,6 @@
  *
  *   pnpm b2b:smoke      (costs a few model calls and Cognee credits)
  */
-import { ACME_PROFILE, FRAME_PROFILE } from "../src/shared/buyer-agent.ts";
 import { buildRelationship, ordersFromHistory } from "../src/shared/relationship.ts";
 import { SEED_BUYERS } from "../src/shared/seed-data.ts";
 import { GovernedModel } from "../src/vault/governance.ts";
@@ -16,7 +15,7 @@ import { defaultMandate } from "../src/vault/mandate.ts";
 import { defaultMarket } from "../src/vault/market.ts";
 import { CogneeMemory, memoryConfig } from "../src/vault/memory.ts";
 import { CogneeNegotiationMemory } from "../src/vault/recall.ts";
-import { negotiate, transcript } from "../src/vault/test-harness.ts";
+import { ACME, FRAME, negotiate, transcript } from "../src/vault/test-harness.ts";
 
 const model = new GovernedModel(process.env);
 const { config } = memoryConfig(process.env);
@@ -40,8 +39,8 @@ function relationshipOf(buyerId: string) {
 
 try {
   for (const [label, profile] of [
-    ["Acme Robotics · spot order", ACME_PROFILE],
-    ["Acme Automation · 12-month frame agreement", FRAME_PROFILE],
+    ["Acme Robotics · spot order", ACME()],
+    ["Acme Automation · 12-month frame agreement", FRAME()],
   ] as const) {
     const r = await negotiate(profile, defaultMandate(), {
       model: new GovernedModel(process.env),
@@ -66,7 +65,7 @@ try {
     memory.invalidate();
     console.log(`  memory flushed + cognified ${t()}\n`);
   }
-  const brief = await memory.recall({ deal_id: "deal_smoke_final", buyer_id: FRAME_PROFILE.buyer_id, group_id: "grp_acme", listing_title: "EG-200 Edge AI Gateway" });
+  const brief = await memory.recall({ deal_id: "deal_smoke_final", buyer_id: FRAME().buyer_id, group_id: "grp_acme", listing_title: "EG-200 Edge AI Gateway" });
   console.log(`━━ recall brief for the group now:\n${brief ?? "(none)"}\n`);
   for (const l of memory.log) console.log(`  ${l.at.slice(11, 19)} ${l.event}: ${l.detail}`);
 } finally {

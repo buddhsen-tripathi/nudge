@@ -4,14 +4,15 @@
  *   pnpm db:migrate                          # against MONGODB_URI / MONGODB_DB (.dev.vars)
  *
  * MongoDB has no fixed schema, so "schema" here means: the collections exist with $jsonSchema validators
- * on the integrity-critical ones (deals, rounds, audit_log, violations, escrows), the indexes the desk
- * relies on (including the unique (deal_id, seq) that serializes audit-chain appends), and the seeded catalog.
+ * on the integrity-critical ones (deals, rounds, audit_log, violations), the indexes the desk relies on
+ * (including the unique (deal_id, seq) that serializes audit-chain appends), and the seeded catalog.
  * Validators run with validationLevel "strict" / validationAction "error", so a buggy or hostile write
- * of a malformed audit record or escrow is refused by the database, not just by the Worker.
+ * of a malformed deal or audit record is refused by the database, not just by the Worker.
  */
 import type { Db, Document } from "mongodb";
 import { MongoClient } from "mongodb";
-import { ESCROW_STATES } from "../src/shared/desk-api.ts";
+import { seedListings, SEED_BUYERS } from "../src/shared/seed-data.ts";
+import { sha256Hex } from "../src/shared/signing.ts";
 import { collections, ensureIndexes } from "../src/worker/db.ts";
 import type { VaultPort } from "../src/worker/desk.ts";
 import { Desk } from "../src/worker/desk.ts";
@@ -25,19 +26,17 @@ const sha256 = { bsonType: "string", pattern: "^[0-9a-f]{64}$" };
 const VALIDATORS: Record<string, Document> = {
   deals: {
     bsonType: "object",
-    required: ["_id", "listing_id", "buyer_id", "seller_id", "mode", "status", "tier", "round", "version", "created_at", "updated_at"],
+    required: ["_id", "listing_id", "buyer_id", "seller_id", "status", "tier", "round", "version", "created_at", "updated_at"],
     properties: {
       _id: { bsonType: "string", pattern: "^deal_[a-z0-9]{8,40}$" },
       listing_id: str,
       buyer_id: str,
       seller_id: str,
-      mode: { enum: ["D2C", "B2B"] },
       status: { enum: ["NEGOTIATING", "AGREED", "CLOSED", "TERMINATED"] },
       tier: { enum: ["A", "B", "C"] },
       round: nonNeg,
       version: nonNeg,
       gross: { bsonType: ["int", "long", "double", "null"] },
-      escrow_state: { enum: [...ESCROW_STATES, "CANCELLED", null] },
       created_at: isoDate,
       updated_at: isoDate,
     },
@@ -78,25 +77,9 @@ const VALIDATORS: Record<string, Document> = {
       at: isoDate,
     },
   },
-  escrows: {
-    bsonType: "object",
-    required: ["_id", "state", "requirement", "mode", "gross", "required_lock", "locked", "balance_due", "released", "version"],
-    properties: {
-      _id: str,
-      state: { enum: [...ESCROW_STATES, "CANCELLED"] },
-      requirement: { enum: ["STANDARD", "SPLIT_MILESTONE", "PREFUNDED_100"] },
-      mode: { enum: ["D2C", "B2B"] },
-      gross: nonNeg,
-      required_lock: nonNeg,
-      locked: nonNeg,
-      balance_due: nonNeg,
-      released: nonNeg,
-      version: nonNeg,
-    },
-  },
 };
 
-const ALL_COLLECTIONS = ["listings", "buyers", "deals", "rounds", "audit_log", "violations", "model_calls", "escrows", "settings"];
+const ALL_COLLECTIONS = ["listings", "buyers", "deals", "rounds", "audit_log", "violations", "model_calls", "settings"];
 
 interface Migration {
   id: string;
@@ -146,8 +129,7 @@ const MIGRATIONS: Migration[] = [
     id: "005_activity_indexes",
     async run(db) {
       await db.collection("audit_log").createIndex({ at: -1, seq: -1 });
-      await db.collection("escrows").createIndex({ state: 1 });
-      return "indexes for the cross-deal activity feed and open escrows";
+      return "index for the cross-deal activity feed";
     },
   },
   {
@@ -159,6 +141,44 @@ const MIGRATIONS: Migration[] = [
       await new Desk(collections(db), noVault).seed();
       const groups = await db.collection("buyers").distinct("group_id");
       return `registry refreshed (${await db.collection("buyers").countDocuments()} buyers, groups: ${groups.filter(Boolean).join(", ")}); indexes for quote expiry, quarterly capacity and groups`;
+    },
+  },
+  {
+    id: "007_b2b_console",
+    async run(db) {
+      // B2B only: no escrow ledger, no consumer catalog, and buyers carry an editable agent persona.
+      const existing = new Set((await db.listCollections({}, { nameOnly: true }).toArray()).map((c) => c.name));
+      if (existing.has("escrows")) await db.collection("escrows").drop();
+      await db.collection("deals").updateMany({}, { $unset: { mode: "", escrow_state: "", scenario: "" } });
+
+      const listings = seedListings();
+      const traded = new Set<string>(await db.collection("deals").distinct("listing_id"));
+      const dropListings = await db.collection("listings").deleteMany({ _id: { $nin: [...listings.map((l) => l._id), ...traded] as never[] } });
+      for (const l of listings) await db.collection("listings").replaceOne({ _id: l._id as never }, l, { upsert: true });
+
+      const buyersWithDeals = new Set<string>(await db.collection("deals").distinct("buyer_id"));
+      const dropBuyers = await db.collection("buyers").deleteMany({ _id: { $nin: [...SEED_BUYERS.map((b) => b._id), ...buyersWithDeals] as never[] } });
+      const now = new Date().toISOString();
+      for (const { api_key, ...b } of SEED_BUYERS) {
+        await db.collection("buyers").updateOne(
+          { _id: b._id as never },
+          { $set: { ...b, updated_at: now }, $setOnInsert: { api_key_sha256: await sha256Hex(api_key), created_at: now } },
+          { upsert: true },
+        );
+      }
+      await db.collection("audit_log").createIndex({ at: -1, seq: -1 });
+      return `dropped escrows; removed ${dropListings.deletedCount} listings and ${dropBuyers.deletedCount} buyers; ${listings.length} listings and ${SEED_BUYERS.length} personas in place`;
+    },
+  },
+  {
+    // Separate from 007 because collMod needs dbAdmin: with a readWrite-only user this step fails and stays
+    // pending (the data changes above still land), and re-running with an admin user applies it.
+    id: "008_b2b_validators",
+    async run(db) {
+      for (const [name, schema] of Object.entries(VALIDATORS)) {
+        await db.command({ collMod: name, validator: { $jsonSchema: schema }, validationLevel: "strict", validationAction: "error" });
+      }
+      return `validators refreshed on ${Object.keys(VALIDATORS).join(", ")} (deals no longer require mode)`;
     },
   },
 ];

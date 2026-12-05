@@ -4,10 +4,9 @@
  *
  *   pnpm llm:smoke
  */
-import { ACME_PROFILE, VOLT_PROFILE } from "../src/shared/buyer-agent.ts";
 import { GovernedModel } from "../src/vault/governance.ts";
 import { defaultMandate } from "../src/vault/mandate.ts";
-import { negotiate, transcript } from "../src/vault/test-harness.ts";
+import { ACME, negotiate, transcript, VOLT } from "../src/vault/test-harness.ts";
 
 const model = new GovernedModel(process.env);
 console.log(`route ${model.route} · model ${model.model}\n`);
@@ -17,11 +16,10 @@ if (model.route === "disabled") {
 }
 
 for (const [label, profile, mode] of [
-  ["Acme · Runway", ACME_PROFILE, "RUNWAY"],
-  ["Volt · tier C", VOLT_PROFILE, "CASH_RICH"],
+  ["Acme · Runway", ACME(), "RUNWAY"],
+  ["Volt · tier C", VOLT(), "CASH_RICH"],
 ] as const) {
-  const mandate = defaultMandate();
-  mandate.b2b.liquidity_mode = mode;
+  const mandate = { ...defaultMandate(), liquidity_mode: mode };
   const r = await negotiate(profile, mandate, { model: new GovernedModel(process.env), dealId: `deal_smoke${Date.now().toString(36)}` });
   console.log(`━━ ${label} → ${r.last.status}`);
   for (const line of transcript(r.history)) console.log("  " + line);
