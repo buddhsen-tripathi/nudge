@@ -182,6 +182,8 @@ export function marketSummary(book: MarketBook, at: Date) {
   }));
 }
 
+export type { FeedSummary, MarketView } from "../shared/owner-api.ts";
+
 const round4 = (x: number) => Math.round(x * 10_000) / 10_000;
 
 export function addObservation(book: MarketBook, feedId: string, obs: Observation): MarketBook {

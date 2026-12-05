@@ -11,6 +11,7 @@
  *   POST /owner/market/reset
  *   GET  /owner/memory    negotiation-memory status and recent activity
  *   POST /owner/memory/flush
+ *   POST /owner/simulate  what-if negotiation against the live mandate + market, nothing persisted
  *
  * The desk token can only run rounds and read public info. Only the owner
  * token can read or change the mandate, and the owner talks to the vault
@@ -25,9 +26,11 @@ import { decideRound } from "./engine.ts";
 import type { GovernedModel } from "./governance.ts";
 import type { VaultSigner } from "./keys.ts";
 import { LiquidityMode, MandatePatch } from "./mandate.ts";
+import type { MarketView } from "../shared/owner-api.ts";
 import { marketSummary, Observation, priceAt, resolveEconomics } from "./market.ts";
 import type { CogneeNegotiationMemory } from "./recall.ts";
 import { marketFact } from "./recall.ts";
+import { simulate, SimulationRequest } from "./simulate.ts";
 import type { MandateStore, MarketStore } from "./store.ts";
 
 /** A recorded price that moves a feed at least this much (vs its previous point) becomes a memory fact. */
@@ -137,7 +140,7 @@ export function createVaultApp(cfg: VaultConfig, store: MandateStore, model: Gov
 
   app.post("/owner/mandate/reset", async (c) => c.json(await store.reset()));
 
-  const marketView = async () => {
+  const marketView = async (): Promise<MarketView> => {
     const book = await marketStore!.load();
     const now = new Date();
     const mandate = await store.load();
@@ -190,6 +193,18 @@ export function createVaultApp(cfg: VaultConfig, store: MandateStore, model: Gov
     if (!memory) return c.json({ error: "memory disabled" }, 404);
     await memory.flush();
     return c.json({ ok: true, recent: memory.log.slice(-5) });
+  });
+
+  app.post("/owner/simulate", async (c) => {
+    const body = SimulationRequest.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return c.json({ error: "invalid simulation", issues: body.error.issues.slice(0, 5) }, 400);
+    if (body.data.strategist === "llm" && model.route === "disabled") return c.json({ error: "no model route configured for the LLM strategist" }, 400);
+    try {
+      const result = await simulate({ mandate: await store.load(), market: marketStore ? await marketStore.load() : null, model }, body.data);
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "simulation failed" }, 400);
+    }
   });
 
   return app;
