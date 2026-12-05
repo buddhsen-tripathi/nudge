@@ -9,6 +9,9 @@ import { loadSigner } from "./keys.ts";
 import { CogneeNegotiationMemory } from "./recall.ts";
 import { createVaultApp } from "./server.ts";
 import { MandateStore, MarketStore } from "./store.ts";
+import { RunStore } from "./world/runs.ts";
+import { SeasonMemory } from "./world/season-memory.ts";
+import { webSearchFrom } from "./web-search.ts";
 
 const env = process.env;
 const dataDir = env.VAULT_DATA_DIR ?? ".vault-data";
@@ -29,7 +32,9 @@ await market.load();
 const signer = await loadSigner(dataDir);
 const model = new GovernedModel(env);
 const { config: memoryCfg, status: memory } = memoryConfig(env);
-const negotiationMemory = memoryCfg ? new CogneeNegotiationMemory(new CogneeMemory(memoryCfg), mandate.seller_id) : null;
+const cognee = memoryCfg ? new CogneeMemory(memoryCfg) : null;
+const negotiationMemory = cognee ? new CogneeNegotiationMemory(cognee, mandate.seller_id) : null;
+const seasonMemory = cognee ? new SeasonMemory(cognee) : null;
 
 const app = createVaultApp(
   {
@@ -43,7 +48,7 @@ const app = createVaultApp(
   store,
   model,
   signer,
-  { market, memory: negotiationMemory },
+  { market, memory: negotiationMemory, seasonMemory, runs: new RunStore(dataDir), search: webSearchFrom(env) },
 );
 
 serve({ fetch: app.fetch, port }, (info) => {

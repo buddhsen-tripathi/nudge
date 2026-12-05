@@ -11,7 +11,15 @@
  *   POST /owner/market/reset
  *   GET  /owner/memory    negotiation-memory status and recent activity
  *   POST /owner/memory/flush
+ *   POST /owner/memory/recall  { buyer_id, group_id? }   what memory would brief the strategist
  *   POST /owner/simulate  what-if negotiation against the live mandate + market, nothing persisted
+ *   GET  /owner/world     the preset supply-chain world (parties, policies, tenders) and its default scenario
+ *   POST /owner/world/season  { scenario }   run every party's agent through the season, nothing persisted
+ *   POST /owner/world/agent   { session, scenario, month, focus?, messages }   analyst agent, NDJSON stream
+ *   POST /owner/world/runs    { scenario }   live season: every party's agent reasons with the model and its memory, NDJSON stream
+ *   GET  /owner/world/runs    stored live runs;  GET /owner/world/runs/:id  one run
+ *   GET  /owner/world/memory  per-party memory datasets and seeding state;  POST /owner/world/memory/seed
+ *   GET  /owner/world/memory/graph/:party   a party's knowledge graph (Cognee)
  *
  * The desk token can only run rounds and read public info. Only the owner
  * token can read or change the mandate, and the owner talks to the vault
@@ -25,12 +33,15 @@ import type { VaultInfo } from "../shared/vault-api.ts";
 import { decideRound } from "./engine.ts";
 import type { GovernedModel } from "./governance.ts";
 import type { VaultSigner } from "./keys.ts";
-import { LiquidityMode, MandatePatch } from "./mandate.ts";
-import type { MarketView } from "../shared/owner-api.ts";
+import { MandatePatch } from "./mandate.ts";
+import type { MarketView, MemoryView } from "../shared/owner-api.ts";
 import { marketSummary, Observation, priceAt, resolveEconomics } from "./market.ts";
 import type { CogneeNegotiationMemory } from "./recall.ts";
 import { marketFact } from "./recall.ts";
 import { simulate, SimulationRequest } from "./simulate.ts";
+import { createWorldRoutes, type RunStorePort } from "./world/routes.ts";
+import type { WebSearch } from "./web-search.ts";
+import type { SeasonMemory } from "./world/season-memory.ts";
 import type { MandateStore, MarketStore } from "./store.ts";
 
 /** A recorded price that moves a feed at least this much (vs its previous point) becomes a memory fact. */
@@ -57,11 +68,19 @@ export interface VaultServices {
   market?: MarketStore | null;
   /** Negotiation memory (Cognee Cloud). */
   memory?: CogneeNegotiationMemory | null;
+  /** Per-party season memory (Cognee) for the supply-chain world. */
+  seasonMemory?: SeasonMemory | null;
+  /** Stored live season runs. */
+  runs?: RunStorePort | null;
+  /** Real-world web search (You.com) for the analyst and live agents. */
+  search?: WebSearch | null;
 }
 
 export function createVaultApp(cfg: VaultConfig, store: MandateStore, model: GovernedModel, signer: VaultSigner, services: VaultServices = {}) {
   const marketStore = services.market ?? null;
   const memory = services.memory ?? null;
+  const seasonMemory = services.seasonMemory ?? null;
+  const runs = services.runs ?? null;
   const app = new Hono();
   // Rounds are processed one at a time per deal so the history the desk sent is the history we decide on.
   const dealLocks = new Map<string, Promise<unknown>>();
@@ -91,7 +110,7 @@ export function createVaultApp(cfg: VaultConfig, store: MandateStore, model: Gov
       model_route: model.route,
       model: model.model,
       mandate_version: m.version,
-      liquidity_mode: m.b2b.liquidity_mode,
+      liquidity_mode: m.liquidity_mode,
       ...(cfg.memory ? { memory: cfg.memory } : {}),
       ...(marketStore
         ? await marketStore.load().then((b) => ({ market: { version: b.version, feeds: Object.keys(b.feeds).length, updated_at: b.updated_at } }))
@@ -129,13 +148,6 @@ export function createVaultApp(cfg: VaultConfig, store: MandateStore, model: Gov
     const patch = MandatePatch.safeParse(await c.req.json().catch(() => null));
     if (!patch.success) return c.json({ error: "invalid mandate patch", issues: patch.error.issues.slice(0, 5) }, 400);
     return c.json(await store.update(patch.data));
-  });
-
-  app.post("/owner/mandate/liquidity", async (c) => {
-    const body = (await c.req.json().catch(() => null)) as { mode?: unknown } | null;
-    const mode = LiquidityMode.safeParse(body?.mode);
-    if (!mode.success) return c.json({ error: "mode must be CASH_RICH or RUNWAY" }, 400);
-    return c.json(await store.update({ b2b: { liquidity_mode: mode.data } }));
   });
 
   app.post("/owner/mandate/reset", async (c) => c.json(await store.reset()));
@@ -185,14 +197,32 @@ export function createVaultApp(cfg: VaultConfig, store: MandateStore, model: Gov
     return c.json(await marketView());
   });
 
-  app.get("/owner/memory", (c) =>
-    c.json(memory ? { enabled: true, dataset: memory.datasetName, recent: memory.log.slice(-20) } : { enabled: false, ...(cfg.memory && !cfg.memory.enabled ? { reason: cfg.memory.reason } : {}) }),
-  );
+  app.get("/owner/memory", (c) => {
+    const view: MemoryView = memory
+      ? { enabled: true, dataset: memory.datasetName, ...memory.counts, recent: memory.log.slice(-30).reverse() }
+      : { enabled: false, reason: cfg.memory && !cfg.memory.enabled ? cfg.memory.reason : "not configured" };
+    return c.json(view);
+  });
 
   app.post("/owner/memory/flush", async (c) => {
     if (!memory) return c.json({ error: "memory disabled" }, 404);
     await memory.flush();
-    return c.json({ ok: true, recent: memory.log.slice(-5) });
+    return c.json({ ok: true });
+  });
+
+  /** What the strategist would be told about a buyer right now (the brief stays with the owner). */
+  app.post("/owner/memory/recall", async (c) => {
+    if (!memory) return c.json({ error: "memory disabled" }, 404);
+    const body = (await c.req.json().catch(() => null)) as { buyer_id?: unknown; group_id?: unknown; listing_title?: unknown } | null;
+    if (typeof body?.buyer_id !== "string") return c.json({ error: "body must be { buyer_id, group_id?, listing_title? }" }, 400);
+    const started = Date.now();
+    const brief = await memory.recall({
+      deal_id: `owner_${Date.now().toString(36)}`,
+      buyer_id: body.buyer_id,
+      group_id: typeof body.group_id === "string" ? body.group_id : null,
+      listing_title: typeof body.listing_title === "string" ? body.listing_title : "any product",
+    });
+    return c.json({ brief, elapsed_ms: Date.now() - started });
   });
 
   app.post("/owner/simulate", async (c) => {
@@ -206,6 +236,11 @@ export function createVaultApp(cfg: VaultConfig, store: MandateStore, model: Gov
       return c.json({ error: err instanceof Error ? err.message : "simulation failed" }, 400);
     }
   });
+
+  app.route(
+    "/",
+    createWorldRoutes({ model, seasonMemory, runs, search: services.search ?? null, memoryReason: cfg.memory && !cfg.memory.enabled ? cfg.memory.reason : undefined }),
+  );
 
   return app;
 }
