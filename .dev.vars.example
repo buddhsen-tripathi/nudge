@@ -16,7 +16,7 @@ VAULT_OWNER_TOKEN=dev-owner-token
 VAULT_ALLOWED_ORIGINS=http://localhost:5173
 # Strategist model: auto (LLM when credentials exist) | llm | deterministic
 NUDGE_STRATEGIST=auto
-NUDGE_MODEL=anthropic/claude-opus-5.5
+NUDGE_MODEL=anthropic/claude-sonnet-5.5
 # Direct OpenRouter (local development):
 OPENROUTER_API_KEY=
 # Or govern every call through Coder's AI Gateway (OpenAI-compatible endpoint, upstream = OpenRouter):
@@ -34,3 +34,6 @@ COGNEE_URL=
 COGNEE_TENANT_ID=
 # Secret key from Cognee Cloud → API Keys → Keys table (sent as X-Api-Key)
 COGNEE_API_KEY=
+
+# You.com Search API: real-world headlines for live agents and the analyst's web_search (optional)
+YOU_API_KEY=

@@ -32,7 +32,7 @@ data "coder_parameter" "model" {
   display_name = "Strategist model"
   description  = "The model the vault's strategist may use; must also be allowed by the AI Gateway policy."
   type         = "string"
-  default      = "anthropic/claude-opus-5.5"
+  default      = "anthropic/claude-sonnet-5.5"
   mutable      = true
   option {
     name  = "Claude Opus 5.5"
