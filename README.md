@@ -3,7 +3,7 @@
 **Seller-first autonomous deal desk.** Seller agents haggle with buyer agents inside hard margin, inventory and cash-flow guardrails. When a buyer lowballs, the seller answers with a *nudge* (a bundle, an early-pay incentive or a commitment) instead of a price cut. The seller's floors never leave the seller's sandbox. A model can only choose among counters that have already passed a deterministic policy gate.
 
 ```
- buyer agents ──HTTPS / Intent Envelopes──▶  DESK  (Cloudflare Worker + MongoDB)
+ buyer agents ──HTTPS / Intent Envelopes ──▶  DESK  (Cloudflare Worker + MongoDB)
                                                │  envelope firewall · underwriting A/B/C
                                                │  escrow state machines · hash-chained audit
                                                │  signature verification (pinned vault key)
